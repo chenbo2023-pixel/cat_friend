@@ -4,9 +4,9 @@
 
 ## 当前范围与状态
 
-已确定首版只做 Android 浏览器监控，通过已有 WireGuard 访问树莓派。网页和视频服务部署在树莓派；云主机负责已有隧道路由转发，无需新增视频代码，但视频流仍经过云主机并消耗带宽。Android 到树莓派视频端口的访问待验收。
+首版为Android浏览器经已有WireGuard访问树莓派，用户已确认完成一轮基础观看验证。网页和视频服务部署在树莓派；云主机负责已有隧道路由转发，视频流经过云主机并消耗带宽。
 
-已实现 `catfriend-video` 的 Rust/MJPEG 服务、rpicam 持续采集适配器、变化的测试输入和 Android 网页。本地代码与模拟链路已验证，树莓派真实采集、手动部署、Android 显示及持续运行仍待验收。用户已确定当前用SSH前台手动启停，暂不安装或启用视频自启动；程序运行期间持续采集，关闭网页不会停止采集。起步配置为 640×480、5fps，Mac 测试源约 5fps，不代表实机推流性能。iPhone 视频接入、ROS2、UART 和执行器不属于首版监控范围。运行步骤见[视频服务说明](catfriend-video/README.md)。
+已实现并部署 `catfriend-video` 的 Rust/MJPEG 服务、rpicam采集和Android网页。本地测试、Pi两轮短时真实采集与启停已通过，用户确认完成一轮Android手机验证，基础观看通过；后台返回、网络切换等逐项结果及长期运行待验收。用户确定用SSH前台手动启停，视频自启动未安装或启用；运行期间持续采集，关闭网页不会停止采集。配置640×480、5fps，Pi短时HTTP收到帧率约5.3fps，不代表Android显示帧率。运行步骤见[视频服务说明](catfriend-video/README.md)，实际测量见[部署记录](catfriend-video/部署记录.md)。
 
 ## 代码位置与职责
 
@@ -42,7 +42,9 @@
     ├── tests/
     │   ├── fake_rpicam.py
     │   ├── smoke.py
+    │   ├── pi_verify.py
     │   └── player.test.cjs
+    ├── 部署记录.md
     └── README.md
 ```
 
@@ -65,7 +67,7 @@
 
 ## Mac、树莓派和 Git 同步
 
-Mac 当前仓库为 `/Users/chenbo21/Desktop/cat_friend`。树莓派建议克隆同一个仓库至 `/home/cat/cat_friend`；克隆和远端推送认证尚未配置或验收。
+Mac 当前仓库为 `/Users/chenbo21/Desktop/cat_friend`。树莓派已在 `/home/cat/cat_friend` 接入同一个仓库，保留原有相机验收照片，GitHub拉取已验证；远端推送认证尚未配置或验收。
 
 通过 VS Code Remote SSH 连接 `cat-pi` 后，打开 `/home/cat/cat_friend/设备端服务/catfriend-video` 即可直接编辑、编译和运行设备端代码。编辑器界面在 Mac，文件和远程终端在树莓派。
 

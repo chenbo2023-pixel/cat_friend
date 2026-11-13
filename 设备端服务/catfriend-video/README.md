@@ -6,11 +6,12 @@
 
 - 已实现：变化的测试输入、rpicam 持续采集适配器、JPEG 增量分帧、最新帧共享、观看人数限制、采集故障退避恢复、网络写入超时、截图、采集状态和 Android 网页。
 - 已本地验证：Rust 单元测试、真实 HTTP 流与截图、多个观众和名额回收、模拟 rpicam 输出与退出恢复、无帧超时、SIGTERM 停止，以及网页逻辑模拟测试。
-- 尚未验收：Pi4 上实际连续采集、Android 浏览器实际显示和网络切换、树莓派手动部署与启停、至少一小时连续运行、真实带宽及端到端延迟。已只读确认Pi的rpicam支持所需参数，WireGuard运行且8090端口空闲；尚未部署。
+- 已实机验证：Pi release部署、真实rpicam连续采集、HTTP流与截图、两次手动启动和Ctrl-C信号停止、相机及端口释放。用户已确认完成一轮Android手机验证，基础观看通过。
+- 尚未验收：Android后台返回、网络切换和弱网恢复的逐项结果、至少一小时连续运行、手机显示帧率及端到端延迟。详情见[部署记录](部署记录.md)。
 
 用户已确定当前通过 SSH 前台手动启动，使用结束按 Ctrl-C 停止。程序运行期间持续采集，即使没有观众也不会暂停摄像头；退出后释放摄像头并关闭观看连接。视频自启动暂不安装或启用，保留模板供未来另行决定。
 
-本地测试使用 640×480、5fps 配置，短时状态统计约 5fps；这是 Mac 测试源结果，不代表 OV5647 的推流性能或 Android 显示帧率。
+本地测试使用640×480、5fps配置，Mac测试源约5fps。Pi两轮短时HTTP读取约5.3fps、JPEG数据约1.3Mbps，配置仍为5fps；这些结果不代表Android显示帧率或端到端延迟。
 
 ## 文件与执行位置
 
@@ -46,9 +47,9 @@ cargo +stable run --locked -- --config config/mac.example.toml
 
 本次验证工具链为 Rust/Cargo 1.87.0 stable。使用可满足 `Cargo.lock` 依赖的 Rust 工具链；Bookworm 自带的旧 Rust 包不能直接视为满足要求。`Cargo.lock` 随源码管理，`target/` 不提交。
 
-## 树莓派手动运行（待执行）
+## 树莓派手动运行（已部署）
 
-建议源码路径为 `/home/cat/cat_friend/设备端服务/catfriend-video`，通过 VS Code Remote SSH 打开该目录。仓库克隆、推送认证与工具链准备是独立步骤，尚未验收。
+源码位于 `/home/cat/cat_friend/设备端服务/catfriend-video`，通过 VS Code Remote SSH 打开该目录。已将同一Git仓库接入树莓派现有目录并同步 `d0fb073`，保留 `camera_test/front.jpg`。已安装 `cat` 用户级 Rust/Cargo 1.87.0；未修改shell启动文件，编译时可使用下方绝对路径。树莓派GitHub拉取已验证，推送认证仍待配置。
 
 先检查摄像头和工具：
 
@@ -64,14 +65,23 @@ rpicam-vid --help
 
 ```bash
 cd /home/cat/cat_friend/设备端服务/catfriend-video
-cp config/pi.example.toml config/pi.toml
-cargo +stable build --release --locked -j 1
+test -f config/pi.toml || cp config/pi.example.toml config/pi.toml
+/home/cat/.cargo/bin/cargo +1.87.0 build --release --locked -j 1
 ./target/release/catfriend-video --config config/pi.toml
 ```
 
 `pi.toml` 是忽略提交的实际设备配置，可调整相机编号、工具路径和画面参数。`-j 1` 限制并行编译，降低 Pi4 构建期的内存压力。
 
-部署完成后，日常使用只需通过 SSH 前台运行已编译程序：
+本次编译通过命令行临时指定rsproxy源，未创建全局Cargo镜像配置。若默认源下载不稳定，可使用：
+
+```bash
+/home/cat/.cargo/bin/cargo +1.87.0 \
+  --config 'source.crates-io.replace-with="rsproxy"' \
+  --config 'source.rsproxy.registry="sparse+https://rsproxy.cn/index/"' \
+  build --release --locked -j 1
+```
+
+已完成release构建，日常使用只需通过 SSH 前台运行已编译程序：
 
 ```bash
 ssh cat-pi
@@ -126,6 +136,8 @@ node --test tests/player.test.cjs
 ```
 
 HTTP 测试创建临时配置、启动回环服务，结束后清理；模拟相机只读取测试截图，不打开真实相机。Python 与 Node 测试仅依赖标准库。没有安装 Node 的树莓派可在 Mac 完成网页逻辑测试。
+
+树莓派可执行 `python3 tests/pi_verify.py --seconds 20`，短时启动真实相机并检查连续MJPEG、截图、收到帧率、Ctrl-C信号停止及释放相机和端口。运行此验收前先停止手动视频程序，避免重复占用；测试结束会停止自身启动的采集，不会配置后台或自启动任务。
 
 ## 手动运行与未来微雪环境
 

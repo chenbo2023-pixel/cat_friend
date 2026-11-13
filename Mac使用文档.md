@@ -115,7 +115,7 @@ ssh cat-pi
 
 编辑器界面在 Mac，文件、远程终端和程序运行在树莓派。
 
-设备端使用现有 `cat_friend` 单仓库，代码放在 `设备端服务/`，不使用子仓库或子模块。视频代码及Mac本地验证已完成；树莓派计划克隆同一仓库至 `/home/cat/cat_friend`，视频项目目录为 `/home/cat/cat_friend/设备端服务/catfriend-video`，仓库克隆、推送认证和Pi实机验收仍待完成。目录职责和Git同步步骤见[设备端目录说明](设备端服务/README.md)，本地及Pi运行步骤见[视频服务说明](设备端服务/catfriend-video/README.md)。
+设备端使用现有 `cat_friend` 单仓库，代码放在 `设备端服务/`，不使用子仓库或子模块。树莓派已在 `/home/cat/cat_friend` 接入同一仓库，原有照片已保留，视频项目目录为 `/home/cat/cat_friend/设备端服务/catfriend-video`。GitHub拉取、用户级Rust/Cargo 1.87.0安装、release构建及Pi短时真实视频与启停均通过，用户确认Android基础观看通过；推送认证和长期运行等仍待验收。运行步骤见[视频服务说明](设备端服务/catfriend-video/README.md)，测量边界见[部署记录](设备端服务/catfriend-video/部署记录.md)。
 
 在树莓派编辑后，验证并提交、推送，再在Mac检查工作区状态并用 `git pull --ff-only` 拉取；在Mac开发时反向操作。Remote SSH保存的是树莓派文件，Git不会自动同步两边工作副本，也不会自动构建或重启服务。
 
@@ -180,6 +180,6 @@ sudo /opt/homebrew/bin/bash /opt/homebrew/bin/wg-quick down /Users/chenbo21/.con
 
 1. 重启树莓派，验证家庭网络、WireGuard 和 SSH 自动恢复。
 2. 独立供电方式确认，并验证断网恢复和长时间运行；外部网络下的 SSH 和 VS Code 已实际连接成功，手机热点场景可另行复验。
-3. 摄像头识别、拍照及设备端监控代码本地验证已通过；下一步完成树莓派仓库克隆、推送认证、视频手动部署和Android显示验收；微雪安装和执行器控制暂缓。
+3. 设备端视频构建、Pi短时采集与启停、用户Android基础观看通过；待补后台返回、网络切换、弱网与长期运行逐项结果、端到端延迟，树莓派Git推送认证待配置；微雪安装和执行器控制暂缓。
 
 相关资料：[技术方案设计](技术方案设计.md)、[硬件组装与树莓派配置操作指南](硬件组装与树莓派配置操作指南.md)。
