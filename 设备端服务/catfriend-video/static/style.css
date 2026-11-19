@@ -29,7 +29,7 @@ h1 { font-size: clamp(20px, 4vw, 28px); line-height: 1.4; margin: 5px 0 0; font-
 .source-tag { font-size: 12px; padding: 6px 10px; border: 1px solid #665534; border-radius: 6px; color: #e2c486; white-space: nowrap; }
 .viewport { position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 14px; background: #080b0d; border: 1px solid var(--line); }
 #stream { display: block; width: 100%; height: 100%; object-fit: contain; }
-#stream:not([src]) { visibility: hidden; }
+img#stream:not([src]) { visibility: hidden; }
 .view-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 28px 24px 52px; text-align: center; background: rgb(8 11 13 / 88%); }
 .view-overlay strong { font-size: 19px; font-weight: 500; }
 .view-overlay p { color: var(--muted); font-size: 13px; line-height: 1.7; max-width: 480px; margin: 12px 0 0; }

@@ -7,6 +7,7 @@
 - Mac 尚未设置 WireGuard 开机自动启动。
 - 树莓派已接入 WireGuard，已启用开机启动，Mac 通过 `10.0.0.3` 的 SSH 登录已验证。
 - VS Code Remote SSH 已配置，局域网和 WireGuard 两种入口均已连接并读取 `/home/cat`。
+- 当前推荐从桌面 `猫岗哨远程.command` 打开树莓派项目。该入口使用独立 VS Code 用户数据目录和传统 Remote SSH 启动方式，11月19日已复用本机匹配的1.146.0组件建立管理连接与远端扩展连接；原窗口触发的1.147.0下载已停止，详见第4节。
 
 | 设备 | WireGuard 地址 | 状态 |
 |---|---|---|
@@ -107,6 +108,25 @@ ssh cat-pi
 
 ### VS Code Remote SSH
 
+当前树莓派推荐入口：
+
+1. 双击 Mac 桌面的 `/Users/chenbo21/Desktop/猫岗哨远程.command`。
+2. 新窗口自动连接 `cat-pi`，打开 `/home/cat/cat_friend`。若出现认证提示，在 Terminal/VS Code 提示中输入树莓派密码。
+3. 在此专用窗口继续打开终端、编辑和运行。原 VS Code 窗口保留原配置；从原窗口直接连接仍可能触发最新稳定版 Agent 组件下载。
+
+专用入口运行同一份 VS Code 应用，使用 `/Users/chenbo21/.config/catfriend-vscode` 作为独立用户数据目录；复用本机扩展目录，不复制账号或令牌。独立连接设置为 `remote.SSH.useExecServer=false`、`remote.SSH.experimental.chat=false`。`useExecServer` 在当前扩展中是应用级布尔设置，不支持按主机设置，因此采用专用实例，未修改原用户设置、SSH配置或其他主机；不以关闭扩展更新作为解决方法。
+
+这里的策略是普通远程编辑采用跟随本机具体 commit 的传统启动流程；不是把所有 VS Code 更新永久锁定为1.146.0，也不是全面禁止其他功能显式请求 Exec Server。当前扩展的独立 `resolveExecServer` 路径仍可请求 Exec Server，因此后续另行使用 Agent 功能时不能据此保证没有组件下载。本机应用升级后，匹配的新版本组件仍可能需要安装。专用实例的主题、账号和其他个性化设置独立保存。
+
+11月19日验证记录：
+
+- 原窗口本机1.146.0（commit `69047191fc427f2f92828279aae1d90d8eeda7ab`）SSH认证、CLI和隧道成功，但 Agent supervisor 查询最新 stable，开始下载1.147.0（commit `8a14f0cc1b08d531eb83255ea3764ae22aa932b5`，241,275,716字节）。
+- 用户授权停止下载后，向确认过命令行的两个下载 supervisor 进程发送SIGTERM；最后进度65%，未删除部分下载或旧安装。
+- 在树莓派新增符号链接 `/home/cat/.vscode-server/bin/69047191fc427f2f92828279aae1d90d8eeda7ab`，指向已有 `cli/servers/Stable-69047191fc427f2f92828279aae1d90d8eeda7ab/server`，供传统启动方式复用。
+- 专用入口日志显示 `useExecServer=false`、找到已有安装、未下载组件；服务启动后，远端日志确认 `ManagementConnection` 与 `ExtensionHostConnection` 建立，扩展进程启动。未发现独立CLI下载 supervisor 恢复。用户实际编辑和重连体验待反馈。
+
+以下为原默认窗口的连接方法，保留作历史参考：
+
 1. 在 VS Code 按 `Command+Shift+P`。
 2. 选择 `Remote-SSH: Connect to Host…`。
 3. 在家选择 `cat-pi-lan`；外出选择 `cat-pi`，并确保 Mac WireGuard 已启动。
@@ -115,13 +135,15 @@ ssh cat-pi
 
 编辑器界面在 Mac，文件、远程终端和程序运行在树莓派。
 
-设备端使用现有 `cat_friend` 单仓库，代码放在 `设备端服务/`，不使用子仓库或子模块。树莓派已在 `/home/cat/cat_friend` 接入同一仓库，原有照片已保留，视频项目目录为 `/home/cat/cat_friend/设备端服务/catfriend-video`。GitHub拉取、用户级Rust/Cargo 1.87.0安装、release构建及Pi短时真实视频与启停均通过，用户确认Android基础观看通过；推送认证和长期运行等仍待验收。运行步骤见[视频服务说明](设备端服务/catfriend-video/README.md)，测量边界见[部署记录](设备端服务/catfriend-video/部署记录.md)。
+设备端使用现有 `cat_friend` 单仓库，代码放在 `设备端服务/`，不使用子仓库或子模块。树莓派已在 `/home/cat/cat_friend` 接入同一仓库，原有照片已保留，视频项目目录为 `/home/cat/cat_friend/设备端服务/catfriend-video`。历史MJPEG Pi短时采集/启停及Android基础观看通过。11月16日Bookworm64/aarch64上Rust1.87 release构建完成（9分06秒），真实Pi H.264硬件编码确认；Mac Chromium经已有WireGuard观看720p真实相机，20秒解码14.95fps、页面导航到首帧0.661秒（不是采集到显示延迟），PNG截图、PATCH续租、页面生命周期/名额回收、SIGINT后端口释放通过。Android新模式用户观看、手机后台/网络切换/弱网、一小时和采集到显示延迟仍待验；推送认证待配置。运行见[视频服务说明](设备端服务/catfriend-video/README.md)，实测边界见[部署记录](设备端服务/catfriend-video/部署记录.md)。
 
-在树莓派编辑后，验证并提交、推送，再在Mac检查工作区状态并用 `git pull --ff-only` 拉取；在Mac开发时反向操作。Remote SSH保存的是树莓派文件，Git不会自动同步两边工作副本，也不会自动构建或重启服务。
+已提交版本可在树莓派验证并提交、推送，再在Mac检查工作区状态并用 `git pull --ff-only` 拉取；在Mac开发时反向操作。11月19日WebRTC源码与相关文档纳入Mac本地提交，尚未推送或同步远端提交历史；此前部署时源码未提交，已按变更文件复制并核对哈希，未执行pull/reset/clean或删除式镜像同步。远端不同哈希的用户版未跟踪 `tests/pi_verify.py`（前缀 `02a9f7d…`）与原 `config/pi.toml` 未变，旧二进制备份为 `target/release/catfriend-video.mjpeg-backup`。Remote SSH保存的是树莓派文件，Git不会自动同步、构建或重启。
 
-视频采用SSH前台手动运行：部署后在远程终端进入视频项目目录，执行 `./target/release/catfriend-video --config config/pi.toml`；用完按Ctrl-C并等待退出，再关闭SSH。运行期间持续采集，关闭手机网页不停止相机；当前不安装或启用视频自启动。
+视频采用SSH前台手动运行：在远程终端进入视频项目目录，执行 `./target/release/catfriend-video --config config/pi.webrtc.local.toml` 启用WebRTC；历史MJPEG使用原 `config/pi.toml`。用完按Ctrl-C并等待退出，再关闭SSH。运行期间持续采集，关闭手机网页不停止相机；不安装或启用视频自启动，不宣称当前已在运行。
 
-当前 VS Code 为 `1.135.0`，Server commit 为 `08d4889f9ec4a1685d257b9b95de036c8e1ce1e5`。匹配的 ARM64 Server 已在 Mac 下载，并通过局域网传输、安装到树莓派。
+短时复验先停止旧用户视频服务，在Mac视频项目目录执行 `CATFRIEND_PLAYWRIGHT=/tmp/catfriend-browser/node_modules/playwright python3 tests/webrtc_pi_verify.py --seconds 20`（需已有SSH认证/连接复用、WireGuard与Playwright/Chromium）。脚本自动拥有远端前台服务，检查后停止并核对端口释放，不是常驻观看命令；依赖与详细步骤见[WebRTC部署说明](设备端服务/catfriend-video/WebRTC部署说明.md)。
+
+早期安装时 VS Code 为 `1.135.0`，Server commit 为 `08d4889f9ec4a1685d257b9b95de036c8e1ce1e5`。当时匹配的 ARM64 Server 已在 Mac 下载，并通过局域网传输、安装到树莓派；11月19日本机版本见上方验证记录。
 
 初次安装时曾使用本机下载和兼容启动方式，并在该设置下验证两种入口连接成功。由于用户级设置也影响 `dev` 等其他主机，现已按用户要求移除添加的 `remote.SSH.localServerDownload`、`remote.SSH.useExecServer`、`remote.SSH.showLoginTerminal` 和 `remote.SSH.remotePlatform`，恢复扩展默认行为。
 
@@ -131,7 +153,7 @@ ssh cat-pi
 /home/cat/.vscode-server/cli/servers/Stable-69047191fc427f2f92828279aae1d90d8eeda7ab/server
 ```
 
-旧的慢速下载已停止。默认方式的 `SSH: cat-pi` 已验证能读取 `/home/cat`，不再等待该组件下载。操作前后本机 SSH 配置和 VS Code 用户设置的校验值一致，其他主机连接设置未改动。该版本是当次默认方式请求的组件版本，不代表本机 VS Code 已升级为1.146.0。
+当次旧的慢速下载已停止。默认方式的 `SSH: cat-pi` 已验证能读取 `/home/cat`，不再等待该组件下载。操作前后本机 SSH 配置和 VS Code 用户设置的校验值一致，其他主机连接设置未改动。1.146.0在这份早期记录中是当次默认方式请求的组件版本，不能据组件下载推断当时本机应用版本；11月19日已另行确认本机应用为1.146.0。
 
 VS Code 更新后，可能需要安装对应的新版本 Server。
 
@@ -180,6 +202,6 @@ sudo /opt/homebrew/bin/bash /opt/homebrew/bin/wg-quick down /Users/chenbo21/.con
 
 1. 重启树莓派，验证家庭网络、WireGuard 和 SSH 自动恢复。
 2. 独立供电方式确认，并验证断网恢复和长时间运行；外部网络下的 SSH 和 VS Code 已实际连接成功，手机热点场景可另行复验。
-3. 设备端视频构建、Pi短时采集与启停、用户Android基础观看通过；待补后台返回、网络切换、弱网与长期运行逐项结果、端到端延迟，树莓派Git推送认证待配置；微雪安装和执行器控制暂缓。
+3. 历史MJPEG Android基础观看、WebRTC真实Pi硬件及Mac经WG短时观看/清理通过；待补Android新模式用户观看、手机后台返回/网络切换/弱网、一小时运行和采集到显示延迟，树莓派Git推送认证待配置；微雪安装和执行器控制暂缓。
 
 相关资料：[技术方案设计](技术方案设计.md)、[硬件组装与树莓派配置操作指南](硬件组装与树莓派配置操作指南.md)。

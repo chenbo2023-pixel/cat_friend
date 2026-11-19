@@ -1,0 +1,27 @@
+# Manual Mac test. Requires MediaMTX v1.21.4 and FFmpeg with libx264.
+# Launch: catfriend-video --config config/mac.webrtc.example.toml
+mode = "webrtc"
+
+[server]
+listen = "127.0.0.1:8090"
+max_viewers = 4
+write_timeout_ms = 10000
+
+[capture]
+source = "test_pattern"
+width = 1280
+height = 720
+fps = 15
+stale_after_ms = 5000
+frame_timeout_ms = 15000
+
+[media]
+mediamtx_binary = "mediamtx"
+ffmpeg_binary = "ffmpeg"
+rtsp_port = 8554
+whep_port = 8889
+api_port = 9997
+udp_port = 8189
+media_ip = "127.0.0.1"
+bitrate = 1500000
+keyframe_frames = 15

@@ -2,8 +2,10 @@ mod capture;
 mod config;
 mod frame;
 mod http;
+mod media;
 mod stream;
 mod transport;
+mod whep;
 
 use std::{path::PathBuf, time::Duration};
 use tokio::sync::watch;
@@ -28,13 +30,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(config.server.listen).await?;
     tracing::info!(address = %listener.local_addr()?, source = ?config.capture.source, "设备端视频服务启动");
     let video = stream::Video::new(config);
-    let app = http::router(video.clone());
+    let sessions = whep::Sessions::new(video.clone());
+    let app = http::router_with_sessions(video.clone(), sessions.clone());
     let (stop_sender, stop_receiver) = watch::channel(false);
-    let capture_task = tokio::spawn(capture::run(video.clone(), stop_receiver));
+    let session_task = tokio::spawn(sessions.run(stop_sender.subscribe()));
+    let mut capture_task = tokio::spawn({
+        let video = video.clone();
+        async move {
+            match video.config.mode {
+                config::Mode::Mjpeg => capture::run(video, stop_receiver).await,
+                config::Mode::Webrtc => media::run(video, stop_receiver).await,
+            }
+        }
+    });
     let server = transport::serve(listener, app, write_timeout, stop_sender.subscribe());
     tokio::pin!(server);
     let result = tokio::select! {
-        result = &mut server => result,
+        result = &mut server => {
+            stop_sender.send_replace(true);
+            result
+        },
+        result = &mut capture_task => {
+            tracing::error!(?result, "采集任务提前结束，停止服务");
+            stop_sender.send_replace(true);
+            server.await
+        },
         _ = shutdown_signal() => {
             tracing::info!("准备停止采集和观看连接");
             video.set_state(stream::CaptureState::Stopped, None);
@@ -44,7 +64,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     stop_sender.send_replace(true);
     video.set_state(stream::CaptureState::Stopped, None);
-    let _ = capture_task.await;
+    if !capture_task.is_finished() {
+        let _ = capture_task.await;
+    }
+    let _ = session_task.await;
     result?;
     Ok(())
 }

@@ -1,0 +1,30 @@
+# Manual Pi test; no auto startup. Requires MediaMTX v1.21.4, FFmpeg and rpicam-vid.
+# WireGuard 10.0.0.3 must already be available. Camera must not be in use.
+# RTSP/WHEP/API stay loopback-only; the service proxies WHEP.
+mode = "webrtc"
+
+[server]
+listen = "10.0.0.3:8090"
+max_viewers = 4
+write_timeout_ms = 10000
+
+[capture]
+source = "rpicam"
+binary = "/usr/bin/rpicam-vid"
+camera = 0
+width = 1280
+height = 720
+fps = 15
+stale_after_ms = 5000
+frame_timeout_ms = 15000
+
+[media]
+mediamtx_binary = "/home/cat/cat_friend/设备端服务/catfriend-video/tools/mediamtx"
+ffmpeg_binary = "/usr/bin/ffmpeg"
+rtsp_port = 8554
+whep_port = 8889
+api_port = 9997
+udp_port = 8189
+media_ip = "10.0.0.3"
+bitrate = 1500000
+keyframe_frames = 15

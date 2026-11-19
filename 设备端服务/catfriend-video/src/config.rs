@@ -1,11 +1,55 @@
 use serde::Deserialize;
-use std::{net::SocketAddr, path::Path, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    time::Duration,
+};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Mjpeg,
+    Webrtc,
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub mode: Mode,
     pub server: Server,
     pub capture: Capture,
+    pub media: Media,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Media {
+    pub mediamtx_binary: String,
+    pub ffmpeg_binary: String,
+    pub rtsp_port: u16,
+    pub whep_port: u16,
+    pub api_port: u16,
+    pub udp_port: u16,
+    pub media_ip: IpAddr,
+    pub bitrate: u32,
+    pub keyframe_frames: u32,
+}
+
+impl Default for Media {
+    fn default() -> Self {
+        Self {
+            mediamtx_binary: "mediamtx".into(),
+            ffmpeg_binary: "ffmpeg".into(),
+            rtsp_port: 8554,
+            whep_port: 8889,
+            api_port: 9997,
+            udp_port: 8189,
+            media_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            bitrate: 1_500_000,
+            keyframe_frames: 15,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,6 +157,34 @@ impl Config {
         if c.binary.trim().is_empty() {
             return Err("rpicam binary 不能为空".into());
         }
+        let m = &self.media;
+        let private = match m.media_ip {
+            IpAddr::V4(ip) => ip.is_private(),
+            IpAddr::V6(ip) => ip.is_unique_local(),
+        };
+        if !m.media_ip.is_loopback() && !private {
+            return Err("media_ip 必须是回环或私网地址（建议 WireGuard 地址）".into());
+        }
+        let ports = [
+            self.server.listen.port(),
+            m.rtsp_port,
+            m.whep_port,
+            m.api_port,
+            m.udp_port,
+        ];
+        if ports
+            .iter()
+            .enumerate()
+            .any(|(i, port)| *port == 0 || ports[..i].contains(port))
+        {
+            return Err("服务和媒体端口必须非零且互不相同".into());
+        }
+        if !(64_000..=50_000_000).contains(&m.bitrate) || !(1..=300).contains(&m.keyframe_frames) {
+            return Err("bitrate 必须在 64000..=50000000，keyframe_frames 必须在 1..=300".into());
+        }
+        if m.mediamtx_binary.trim().is_empty() || m.ffmpeg_binary.trim().is_empty() {
+            return Err("mediamtx_binary 和 ffmpeg_binary 不能为空".into());
+        }
         Ok(())
     }
 }
@@ -126,6 +198,57 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_webrtc_settings_and_rejects_unsafe_media() {
+        let valid = "mode = 'webrtc'\n[media]\nmedia_ip = '10.8.0.2'\n";
+        let config = toml::from_str::<Config>(valid).expect("WebRTC config must parse");
+        assert!(config.validate().is_ok());
+        for settings in [
+            "media_ip = '0.0.0.0'",
+            "media_ip = '8.8.8.8'",
+            "media_ip = '::'",
+            "rtsp_port = 8889",
+            "api_port = 8090",
+            "udp_port = 0",
+            "bitrate = 0",
+            "bitrate = 50000001",
+            "keyframe_frames = 0",
+            "keyframe_frames = 301",
+            "ffmpeg_binary = ' '",
+        ] {
+            let config =
+                toml::from_str::<Config>(&format!("mode = 'webrtc'\n[media]\n{settings}")).unwrap();
+            assert!(config.validate().is_err(), "{settings}");
+        }
+    }
+
+    #[test]
+    fn existing_examples_still_load_without_mode_or_media() {
+        for text in [
+            include_str!("../config/mac.example.toml"),
+            include_str!("../config/pi.example.toml"),
+        ] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert!(config.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn defaults_are_mjpeg_and_webrtc_examples_validate() {
+        assert_eq!(Config::default().mode, Mode::Mjpeg);
+        assert_eq!(toml::from_str::<Config>("").unwrap().mode, Mode::Mjpeg);
+        for text in [
+            include_str!("../config/mac.webrtc.example.toml"),
+            include_str!("../config/pi.webrtc.example.toml"),
+        ] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert_eq!(config.mode, Mode::Webrtc);
+            assert!(config.validate().is_ok());
+        }
+        assert_eq!(serde_json::to_string(&Mode::Webrtc).unwrap(), "\"webrtc\"");
+        assert_eq!(serde_json::to_string(&Mode::Mjpeg).unwrap(), "\"mjpeg\"");
+    }
 
     #[test]
     fn rejects_public_binding_and_resource_abuse() {

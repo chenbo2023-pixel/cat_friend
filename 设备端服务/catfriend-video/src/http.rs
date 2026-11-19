@@ -1,4 +1,5 @@
 use crate::stream::Video;
+use crate::{config::Mode, whep::Sessions};
 use axum::{
     body::Body,
     extract::State,
@@ -10,15 +11,23 @@ use axum::{
 use bytes::Bytes;
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
+#[cfg(test)]
 pub fn router(video: Arc<Video>) -> Router {
+    let sessions = Sessions::new(video.clone());
+    router_with_sessions(video, sessions)
+}
+
+pub fn router_with_sessions(video: Arc<Video>, sessions: Arc<Sessions>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/style.css", get(style))
         .route("/player.js", get(player))
+        .route("/webrtc.js", get(webrtc_player))
         .route("/api/status", get(status))
         .route("/snapshot.jpg", get(snapshot))
         .route("/stream.mjpg", get(mjpeg))
         .with_state(video)
+        .merge(crate::whep::router(sessions))
 }
 
 fn no_cache(mut response: Response) -> Response {
@@ -33,10 +42,13 @@ fn no_cache(mut response: Response) -> Response {
     response
 }
 
-async fn index() -> Response {
+async fn index(State(video): State<Arc<Video>>) -> Response {
     asset(
         "text/html; charset=utf-8",
-        include_str!("../static/index.html"),
+        match video.config.mode {
+            Mode::Mjpeg => include_str!("../static/index.html"),
+            Mode::Webrtc => include_str!("../static/webrtc.html"),
+        },
     )
 }
 
@@ -54,6 +66,13 @@ async fn player() -> Response {
     )
 }
 
+async fn webrtc_player() -> Response {
+    asset(
+        "text/javascript; charset=utf-8",
+        include_str!("../static/webrtc.js"),
+    )
+}
+
 fn asset(content_type: &'static str, body: &'static str) -> Response {
     no_cache(([(header::CONTENT_TYPE, content_type)], body).into_response())
 }
@@ -63,6 +82,9 @@ async fn status(State(video): State<Arc<Video>>) -> Response {
 }
 
 async fn snapshot(State(video): State<Arc<Video>>) -> Response {
+    if matches!(video.config.mode, Mode::Webrtc) {
+        return no_cache((StatusCode::CONFLICT, "请使用网页中的截图按钮").into_response());
+    }
     match video.fresh_frame() {
         Some(frame) => no_cache(
             (
@@ -80,6 +102,9 @@ async fn snapshot(State(video): State<Arc<Video>>) -> Response {
 }
 
 async fn mjpeg(State(video): State<Arc<Video>>) -> Response {
+    if matches!(video.config.mode, Mode::Webrtc) {
+        return no_cache((StatusCode::CONFLICT, "当前为实时视频播放模式").into_response());
+    }
     if video.stopped() {
         return no_cache((StatusCode::SERVICE_UNAVAILABLE, "视频服务已停止").into_response());
     }
