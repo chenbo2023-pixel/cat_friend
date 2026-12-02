@@ -40,9 +40,8 @@ function harness({ hidden = false, gather = "complete", play, ignoreAbort = fals
   const ids = ["stream", "updated-at", "test-label", "metric-source", "metric-state",
     "metric-resolution", "metric-fps", "metric-bitrate", "metric-viewers",
     "metric-target", "error-notice", "last-error", "connection-pill",
-    "connection-label", "status-title", "status-detail", "view-title",
-    "view-detail", "view-overlay", "loader", "viewport", "stream-label",
-    "retry-button", "snapshot-button"];
+    "connection-label", "status-detail", "view-title", "view-detail",
+    "view-overlay", "loader", "viewport", "retry-button", "snapshot-button", "snapshot-status"];
   for (const id of ids) {
     const el = { ...target(), textContent: "", hidden: false, disabled: false,
       dataset: {}, setAttribute() {}, removeAttribute() {} };

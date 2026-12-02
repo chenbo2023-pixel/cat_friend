@@ -1,6 +1,7 @@
 mod capture;
 mod config;
 mod frame;
+mod gimbal;
 mod http;
 mod media;
 mod stream;
@@ -31,9 +32,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(address = %listener.local_addr()?, source = ?config.capture.source, "设备端视频服务启动");
     let video = stream::Video::new(config);
     let sessions = whep::Sessions::new(video.clone());
-    let app = http::router_with_sessions(video.clone(), sessions.clone());
+    let gimbal = gimbal::Control::new(video.clone());
+    let app = http::router_with_sessions(video.clone(), sessions.clone(), gimbal.clone());
     let (stop_sender, stop_receiver) = watch::channel(false);
     let session_task = tokio::spawn(sessions.run(stop_sender.subscribe()));
+    let gimbal_stop = stop_sender.subscribe();
+    let gimbal_task = tokio::spawn(async move { gimbal.watch_jog(gimbal_stop).await });
     let mut capture_task = tokio::spawn({
         let video = video.clone();
         async move {
@@ -68,6 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = capture_task.await;
     }
     let _ = session_task.await;
+    let _ = gimbal_task.await;
     result?;
     Ok(())
 }

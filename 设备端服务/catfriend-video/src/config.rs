@@ -20,6 +20,7 @@ pub struct Config {
     pub server: Server,
     pub capture: Capture,
     pub media: Media,
+    pub gimbal: Option<crate::gimbal::Config>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,6 +118,12 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if let Some(gimbal) = &self.gimbal {
+            if self.mode != Mode::Webrtc {
+                return Err("云台控制只在 WebRTC 页面启用".into());
+            }
+            gimbal.validate()?;
+        }
         let ip = self.server.listen.ip();
         let private = match ip {
             std::net::IpAddr::V4(ip) => ip.is_private(),

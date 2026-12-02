@@ -1,55 +1,79 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="live-page">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#111518">
-  <title>CatFriend · 设备监控</title>
+  <meta name="theme-color" content="#191816">
+  <title>猫岗哨</title>
   <link rel="stylesheet" href="./style.css">
   <script src="/webrtc.js" defer></script>
+  <script src="/gimbal.js" defer></script>
 </head>
 <body>
-  <main class="dashboard">
-    <header class="page-header">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">CF</span><div><strong>CatFriend</strong><span class="eyebrow">设备端 · 实时监控</span></div></div>
-      <span class="connection-pill" id="connection-pill" data-tone="waiting"><span class="dot" aria-hidden="true"></span><span id="connection-label">正在连接</span></span>
+  <main class="live-dashboard">
+    <header class="live-header">
+      <h1>猫岗哨</h1>
+      <span class="live-connection" id="connection-pill" data-tone="waiting"><span class="dot" aria-hidden="true"></span><span id="connection-label">连接中</span></span>
     </header>
 
-    <section class="monitor" aria-labelledby="monitor-title">
-      <div class="section-heading">
-        <div><p class="eyebrow">LIVE VIEW</p><h1 id="monitor-title">看看猫咪在做什么</h1></div>
-        <span class="source-tag" id="test-label" hidden>测试画面</span>
-      </div>
+    <section aria-label="实况画面">
       <div class="viewport" id="viewport" aria-busy="true">
         <video id="stream" autoplay muted playsinline aria-label="设备摄像头实时画面"></video>
         <div class="view-overlay" id="view-overlay">
-          <span class="loader" id="loader" aria-hidden="true"></span>
-          <strong id="view-title">正在连接设备</strong>
-          <p id="view-detail">正在准备实时画面，请稍候。</p>
+          <div role="status" aria-atomic="true">
+            <span class="loader" id="loader" aria-hidden="true"></span>
+            <strong id="view-title">正在连接画面</strong>
+            <p id="view-detail">正在准备实时画面。</p>
+          </div>
+          <button class="button control-button" id="retry-button" type="button" hidden>重新连接</button>
         </div>
-        <div class="view-caption"><span class="dot" aria-hidden="true"></span><span id="stream-label">等待画面更新</span></div>
-      </div>
-      <div class="monitor-footer">
-        <div class="status-copy" role="status" aria-live="polite" aria-atomic="true"><strong id="status-title">正在加载</strong><p id="status-detail">连接同一设备上的视频服务。</p></div>
-        <div class="actions"><button class="button button-secondary" id="snapshot-button" type="button" disabled>保存截图 <span aria-hidden="true">↓</span></button><button class="button button-primary" id="retry-button" type="button">重新连接</button></div>
+        <span class="source-tag" id="test-label" hidden>测试画面</span>
       </div>
     </section>
 
-    <section class="metrics-panel" aria-labelledby="metrics-title">
-      <div class="metrics-heading"><h2 id="metrics-title">画面与视频源状态</h2><span id="updated-at">等待状态更新</span></div>
-      <dl class="metrics">
-        <div><dt>视频源</dt><dd id="metric-source">—</dd></div>
-        <div><dt>源状态 / 健康</dt><dd id="metric-state">—</dd></div>
-        <div><dt>配置分辨率</dt><dd id="metric-resolution">—</dd></div>
-        <div><dt>浏览器解码帧率</dt><dd id="metric-fps">—</dd></div>
-        <div><dt>浏览器接收码率</dt><dd id="metric-bitrate">—</dd></div>
-        <div><dt>观看连接</dt><dd id="metric-viewers">—</dd></div>
-        <div><dt>目标码率 / 帧率</dt><dd id="metric-target">—</dd></div>
-      </dl>
-      <div class="error-notice" id="error-notice" hidden><span>设备提示</span><p id="last-error"></p></div>
+    <section class="gimbal-panel" id="gimbal-panel" aria-label="云台控制">
+      <div class="gimbal-directions" role="group" aria-label="云台方向" aria-describedby="gimbal-help">
+        <button class="button" id="gimbal-up" type="button" aria-label="向上" disabled></button>
+        <button class="button" id="gimbal-left" type="button" aria-label="向左" disabled></button>
+        <button class="button" id="gimbal-right" type="button" aria-label="向右" disabled></button>
+        <button class="button" id="gimbal-down" type="button" aria-label="向下" disabled></button>
+      </div>
+      <p id="gimbal-help" hidden>按住方向键转动，松手停止。</p>
+      <p class="gimbal-notice" id="gimbal-status" data-tone="waiting" role="status">等待读取</p>
     </section>
-    <footer class="page-footer"><span>CatFriend · 陪伴不打扰</span><span>设备直连</span></footer>
+
+    <div class="live-tools">
+      <button class="button control-button" id="snapshot-button" type="button" disabled>截图</button>
+      <details class="device-details">
+        <summary class="control-button">设备详情</summary>
+        <div class="device-readouts">
+          <div class="device-heading">
+            <h2>云台位置</h2>
+            <button class="button control-button" id="gimbal-refresh" type="button" disabled>刷新位置</button>
+          </div>
+          <dl class="gimbal-position" aria-label="实际位置">
+            <div><dt>水平</dt><dd id="gimbal-pan">—</dd></div>
+            <div><dt>俯仰</dt><dd id="gimbal-tilt">—</dd></div>
+          </dl>
+          <div class="device-heading">
+            <h2>视频源</h2><span id="updated-at">等待状态更新</span>
+          </div>
+          <dl class="metrics">
+            <div><dt>来源</dt><dd id="metric-source">—</dd></div>
+            <div><dt>状态</dt><dd id="metric-state">—</dd></div>
+            <div><dt>分辨率</dt><dd id="metric-resolution">—</dd></div>
+            <div><dt>解码帧率</dt><dd id="metric-fps">—</dd></div>
+            <div><dt>接收码率</dt><dd id="metric-bitrate">—</dd></div>
+            <div><dt>观看连接</dt><dd id="metric-viewers">—</dd></div>
+            <div><dt>目标码率 / 帧率</dt><dd id="metric-target">—</dd></div>
+          </dl>
+          <p class="device-note" id="status-detail"></p>
+          <div class="error-notice" id="error-notice" hidden><span>设备提示</span><p id="last-error"></p></div>
+        </div>
+      </details>
+    </div>
+    <p class="device-note snapshot-notice" id="snapshot-status" role="status"></p>
   </main>
 </body>
 </html>

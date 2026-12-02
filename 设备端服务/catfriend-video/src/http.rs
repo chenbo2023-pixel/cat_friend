@@ -14,19 +14,26 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 #[cfg(test)]
 pub fn router(video: Arc<Video>) -> Router {
     let sessions = Sessions::new(video.clone());
-    router_with_sessions(video, sessions)
+    let gimbal = crate::gimbal::Control::new(video.clone());
+    router_with_sessions(video, sessions, gimbal)
 }
 
-pub fn router_with_sessions(video: Arc<Video>, sessions: Arc<Sessions>) -> Router {
+pub fn router_with_sessions(
+    video: Arc<Video>,
+    sessions: Arc<Sessions>,
+    gimbal: Arc<crate::gimbal::Control>,
+) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/style.css", get(style))
         .route("/player.js", get(player))
         .route("/webrtc.js", get(webrtc_player))
+        .route("/gimbal.js", get(gimbal_player))
         .route("/api/status", get(status))
         .route("/snapshot.jpg", get(snapshot))
         .route("/stream.mjpg", get(mjpeg))
-        .with_state(video)
+        .with_state(video.clone())
+        .merge(crate::gimbal::router(gimbal))
         .merge(crate::whep::router(sessions))
 }
 
@@ -70,6 +77,13 @@ async fn webrtc_player() -> Response {
     asset(
         "text/javascript; charset=utf-8",
         include_str!("../static/webrtc.js"),
+    )
+}
+
+async fn gimbal_player() -> Response {
+    asset(
+        "text/javascript; charset=utf-8",
+        include_str!("../static/gimbal.js"),
     )
 }
 

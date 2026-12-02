@@ -3,7 +3,10 @@
 
   const byId = (id) => document.getElementById(id);
   const video = byId("stream");
-  const text = (id, value) => { byId(id).textContent = value; };
+  const text = (id, value) => {
+    const element = byId(id);
+    if (element.textContent !== value) element.textContent = value;
+  };
   const finite = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
   const states = { starting: "启动中", streaming: "正在出帧", reconnecting: "源重连中", stopped: "已停止" };
   const backoff = [1000, 2000, 5000, 10000];
@@ -365,31 +368,36 @@
 
   function render() {
     const showing = !!frameActive();
-    let title = "正在连接画面", detail = "正在准备实时画面，请稍候。", tone = "waiting", spinning = true;
+    let title = "正在连接画面", detail = "正在准备实时画面。", label = "连接中", tone = "waiting", spinning = true;
     if (pageAway || document.hidden) {
-      title = "观看已暂停"; detail = "返回页面后将自动恢复连接。"; spinning = false;
+      title = "观看已暂停"; detail = "返回页面后将自动恢复连接。"; label = "已暂停"; spinning = false;
     } else if (!navigator.onLine) {
-      title = "网络已离线"; detail = "检查网络连接，联网后将自动重连。"; tone = "bad"; spinning = false;
+      title = "网络已离线"; detail = "联网后将自动重连。"; label = "离线"; tone = "bad"; spinning = false;
     } else if (showing) {
-      title = "正在播放"; detail = "实时画面已更新，可保存当前画面。"; tone = "good"; spinning = false;
+      label = "在线"; tone = "good"; spinning = false;
     } else if (retryTimer !== null) {
       title = "正在重新连接画面";
       detail = `${message} ${Math.max(1, Math.ceil((retryAt - performance.now()) / 1000))} 秒后重试。`;
+      label = "重连中";
     } else if (message) {
-      title = "画面暂不可用"; detail = message; tone = "bad"; spinning = false;
+      title = "画面暂不可用"; detail = message; label = "画面中断"; tone = "bad"; spinning = false;
     }
-    if (showing && statusFailed) detail += " 设备状态暂不可用。";
-    else if (showing && serverStatus && !serverStatus.healthy) detail += " 设备视频源尚未就绪。";
+    let deviceNote = "";
+    if (showing && statusFailed) deviceNote = "设备状态暂不可用。";
+    else if (showing && serverStatus && !serverStatus.healthy) deviceNote = "设备视频源尚未就绪。";
     byId("connection-pill").dataset.tone = tone;
-    text("connection-label", title);
-    for (const prefix of ["status", "view"]) {
-      text(`${prefix}-title`, title); text(`${prefix}-detail`, detail);
+    text("connection-label", label);
+    if (!showing) {
+      text("view-title", title);
+      text("view-detail", detail);
     }
+    text("status-detail", deviceNote);
     byId("view-overlay").hidden = showing;
     byId("loader").hidden = !spinning;
     byId("viewport").setAttribute("aria-busy", String(spinning));
-    text("stream-label", showing ? "实时画面" : "等待画面更新");
-    byId("retry-button").disabled = !active || performance.now() < manualRetryAt;
+    const retry = byId("retry-button");
+    retry.hidden = showing || (!message && navigator.onLine);
+    retry.disabled = !active || performance.now() < manualRetryAt;
     byId("snapshot-button").disabled = !showing;
   }
 
@@ -424,20 +432,23 @@
 
   byId("snapshot-button").addEventListener("click", () => {
     if (!frameActive() || !video.videoWidth || !video.videoHeight) return;
+    text("snapshot-status", "");
     const ctx = peer;
+    const failed = () => text("snapshot-status", "暂时无法保存截图，请稍后重试。");
     try {
       const canvas = document.createElement("canvas");
       canvas.width = video.videoWidth; canvas.height = video.videoHeight;
       canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
       canvas.toBlob((blob) => {
-        if (!blob || !current(ctx) || !frameActive()) return;
+        if (!current(ctx) || !frameActive()) return;
+        if (!blob) { failed(); return; }
         const url = URL.createObjectURL(blob), link = document.createElement("a");
         link.href = url; link.download = `catfriend-${Date.now()}.png`;
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       }, "image/png");
     } catch (_) {
-      text("status-detail", "暂时无法保存截图，请稍后重试。");
+      failed();
     }
   });
   byId("retry-button").addEventListener("click", () => {
