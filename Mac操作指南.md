@@ -102,16 +102,22 @@ ssh cat-pi
 | `ssh cat@10.0.0.3` | 同上 | 直接输入隧道 IP |
 | `ssh cat-pi-lan` | `cat@192.168.31.179` | Mac 在家庭局域网中时使用 |
 
-这两个别名使用密码认证，避免 SSH agent 自动提交多个密钥导致 `Too many authentication failures`。密码在 SSH 或 VS Code 的认证提示处输入，不保存在配置中。
+这两个别名优先使用本机的 `~/.ssh/id_ed25519`，并保留树莓派 `cat` 账号密码作为备用。`cat-pi` 已通过 WireGuard 验证新连接可使用公钥登录。`cat-pi-lan` 的本机配置已生效，当前局域网地址的 SSH 连接超时，待实测。
 
-配置还启用了 SSH 连接复用，空闲保留 20 分钟。复用已有连接时可能无需再次输入密码；连接退出后会重新认证。
+配置还启用了 SSH 连接复用，空闲保留 20 分钟。要用一条新连接直接走密码认证，在 Mac 的 Terminal 运行下列命令，并在提示处输入树莓派密码。
+
+```bash
+ssh -o ControlPath=none -o PubkeyAuthentication=no -o PreferredAuthentications=password cat-pi
+```
+
+树莓派给每条新 SSH 连接 20 秒完成认证，单条连接最多允许 3 次认证尝试。服务端日志已确认 `cat` 曾通过密码认证。本次配置后的手动密码复测尚未成功。
 
 ### VS Code Remote SSH
 
 当前树莓派推荐入口：
 
 1. 双击 Mac 桌面的 `/Users/chenbo21/Desktop/猫岗哨远程.command`。
-2. 新窗口自动连接 `cat-pi`，打开 `/home/cat/cat_friend`。若出现认证提示，在 Terminal/VS Code 提示中输入树莓派密码。
+2. 新窗口自动连接 `cat-pi`，打开 `/home/cat/cat_friend`。SSH 优先使用密钥，出现树莓派密码提示时可输入 `cat` 账号密码。
 3. 在此专用窗口继续打开终端、编辑和运行。原 VS Code 窗口保留原配置；从原窗口直接连接仍可能触发最新稳定版 Agent 组件下载。
 
 专用入口运行同一份 VS Code 应用，使用 `/Users/chenbo21/.config/catfriend-vscode` 作为独立用户数据目录；复用本机扩展目录，不复制账号或令牌。独立连接设置为 `remote.SSH.useExecServer=false`、`remote.SSH.experimental.chat=false`。`useExecServer` 在当前扩展中是应用级布尔设置，不支持按主机设置，因此采用专用实例，未修改原用户设置、SSH配置或其他主机；不以关闭扩展更新作为解决方法。
@@ -130,18 +136,14 @@ ssh cat-pi
 1. 在 VS Code 按 `Command+Shift+P`。
 2. 选择 `Remote-SSH: Connect to Host…`。
 3. 在家选择 `cat-pi-lan`；外出选择 `cat-pi`，并确保 Mac WireGuard 已启动。
-4. 在认证提示处输入树莓派 `cat` 账号密码。
+4. 如果出现树莓派密码提示，输入 `cat` 账号密码。
 5. 连接后选择“打开文件夹”，打开 `/home/cat` 或其中的实际项目目录。
 
 编辑器界面在 Mac，文件、远程终端和程序运行在树莓派。
 
-设备端使用现有 `cat_friend` 单仓库，代码放在 `设备端服务/`，不使用子仓库或子模块。树莓派已在 `/home/cat/cat_friend` 接入同一仓库，原有照片已保留，视频项目目录为 `/home/cat/cat_friend/设备端服务/catfriend-video`。历史MJPEG Pi短时采集/启停及Android基础观看通过。11月16日Bookworm64/aarch64上Rust1.87 release构建完成（9分06秒），真实Pi H.264硬件编码确认；Mac Chromium经已有WireGuard观看720p真实相机，20秒解码14.95fps、页面导航到首帧0.661秒（不是采集到显示延迟），PNG截图、PATCH续租、页面生命周期/名额回收、SIGINT后端口释放通过。Android新模式用户观看、手机后台/网络切换/弱网、一小时和采集到显示延迟仍待验；推送认证待配置。运行见[视频服务说明](设备端服务/catfriend-video/README.md)，实测边界见[部署记录](设备端服务/catfriend-video/部署记录.md)。
+在 VS Code 远程窗口打开 `/home/cat/cat_friend`。Remote SSH 保存的是树莓派上的文件，Mac 上的工作区需要通过 Git 同步。在一端提交并推送后，先在另一端检查工作区，再用 `git pull --ff-only` 拉取。树莓派拉取已验证，推送认证待配置。
 
-已提交版本可在树莓派验证并提交、推送，再在Mac检查工作区状态并用 `git pull --ff-only` 拉取；在Mac开发时反向操作。11月19日WebRTC源码与相关文档纳入Mac本地提交，尚未推送或同步远端提交历史；此前部署时源码未提交，已按变更文件复制并核对哈希，未执行pull/reset/clean或删除式镜像同步。远端不同哈希的用户版未跟踪 `tests/pi_verify.py`（前缀 `02a9f7d…`）与原 `config/pi.toml` 未变，旧二进制备份为 `target/release/catfriend-video.mjpeg-backup`。Remote SSH保存的是树莓派文件，Git不会自动同步、构建或重启。
-
-视频采用SSH前台手动运行：在远程终端进入视频项目目录，执行 `./target/release/catfriend-video --config config/pi.webrtc.local.toml` 启用WebRTC；历史MJPEG使用原 `config/pi.toml`。用完按Ctrl-C并等待退出，再关闭SSH。运行期间持续采集，关闭手机网页不停止相机；不安装或启用视频自启动，不宣称当前已在运行。
-
-短时复验先停止旧用户视频服务，在Mac视频项目目录执行 `CATFRIEND_PLAYWRIGHT=/tmp/catfriend-browser/node_modules/playwright python3 tests/webrtc_pi_verify.py --seconds 20`（需已有SSH认证/连接复用、WireGuard与Playwright/Chromium）。脚本自动拥有远端前台服务，检查后停止并核对端口释放，不是常驻观看命令；依赖与详细步骤见[WebRTC部署说明](设备端服务/catfriend-video/WebRTC部署说明.md)。
+设备端代码入口见[设备端服务](设备端服务/README.md)，视频启停和实机复验见[WebRTC 部署说明](设备端服务/catfriend-video/WebRTC部署说明.md)。
 
 早期安装时 VS Code 为 `1.135.0`，Server commit 为 `08d4889f9ec4a1685d257b9b95de036c8e1ce1e5`。当时匹配的 ARM64 Server 已在 Mac 下载，并通过局域网传输、安装到树莓派；11月19日本机版本见上方验证记录。
 
@@ -159,7 +161,7 @@ VS Code 更新后，可能需要安装对应的新版本 Server。
 
 ### 常见问题与输入位置
 
-- `Too many authentication failures`：可能是 SSH agent 提交了多个密钥。本机只针对树莓派别名指定密码认证；`dev` 和云主机的密钥配置保留。
+- `Too many authentication failures` 可能是 SSH agent 提交了多个密钥。两个树莓派别名通过 `IdentitiesOnly yes` 限定使用配置里指定的密钥。
 - 普通 SSH 已成功、VS Code 仍停在安装：检查 `Remote-SSH: Show Log` 和远端组件日志，区别认证、下载、解压和服务启动阶段。普通 SSH 不需要 VS Code Server。
 - 避免为解决单一设备问题修改用户级 Remote SSH 启动或下载设置；这些设置可能影响所有主机。
 - `sudo ... wg-quick up` 与配置路径必须属于同一条命令。直接执行 `.conf` 会报权限错误，不应给它增加执行权限。
@@ -176,15 +178,7 @@ WireGuard 可以长期保持开启，空闲时 `PersistentKeepalive=25` 帮助�
 
 ### 微雪上位机网页
 
-微雪程序安装并运行后，在浏览器打开：
-
-```text
-http://10.0.0.3:5000
-```
-
-`5000` 是教程中的默认端口，最终以实际程序配置和监听状态为准。
-
-远程访问不依赖 AccessPopup 热点。当前开发阶段保持树莓派连接家庭路由器，暂缓安装 AccessPopup。
+通过 SSH 转发打开微雪网页的步骤见[微雪启动命令](command.md)。树莓派继续连接家庭路由器即可。
 
 ## 5. 用完关闭隧道
 
@@ -202,6 +196,5 @@ sudo /opt/homebrew/bin/bash /opt/homebrew/bin/wg-quick down /Users/chenbo21/.con
 
 1. 重启树莓派，验证家庭网络、WireGuard 和 SSH 自动恢复。
 2. 独立供电方式确认，并验证断网恢复和长时间运行；外部网络下的 SSH 和 VS Code 已实际连接成功，手机热点场景可另行复验。
-3. 历史MJPEG Android基础观看、WebRTC真实Pi硬件及Mac经WG短时观看/清理通过；待补Android新模式用户观看、手机后台返回/网络切换/弱网、一小时运行和采集到显示延迟，树莓派Git推送认证待配置。用户实测确认整机已组装、微雪组件已安装，微雪页面可控制云台转动；待补记页面入口、实际供电和串口配置，并核验双轴归中及角度反馈。
 
-相关资料：[技术方案设计](技术方案设计.md)、[硬件组装与树莓派配置操作指南](硬件组装与树莓派配置操作指南.md)。
+相关资料见[技术方案设计](技术方案设计.md)和[设备与硬件指南](设备与硬件指南.md#组装与首次验收)。

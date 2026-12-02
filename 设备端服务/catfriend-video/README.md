@@ -1,18 +1,8 @@
 # Android 网页视频监控
 
-独立的树莓派视频服务，使用 Rust/tokio/axum 提供网页，支持默认 MJPEG 和新 `mode = "webrtc"` 两种模式。Android 打开已有 WireGuard，再用浏览器访问树莓派。云主机只参与已有网络转发；本服务不连接云端 `catfriend-web`，不操作 UART、GPIO 或舵机。
+树莓派视频服务使用 Rust/tokio/axum，提供默认 MJPEG 和 `mode = "webrtc"` 两种模式。Android 浏览器通过 WireGuard 访问设备网页。WebRTC 页面可配置云台控制，串口由独立的 [catfriend-gimbal](../catfriend-gimbal/README.md) CLI 持有。
 
-## 实现与验收状态
-
-- 历史 MJPEG 基线：已部署 Pi release、真实 rpicam 连续采集、HTTP 流与截图、两轮手动启动和 Ctrl-C 后相机及端口释放；用户 Android 基础观看通过。配置为 640×480、5fps、质量75，Pi 短时 HTTP 收到约5.3fps、JPEG 数据约1.3Mbps，不代表 Android 显示帧率或端到端延迟。
-- 当前工作树已实现 H.264/WebRTC：rpicam 硬件 H.264 stdout → FFmpeg stream copy → RTSP/TCP → MediaMTX v1.21.4 → 浏览器 WHEP；Rust 提供同源信令、观看限额、会话租约、管线恢复与退出清理，网页支持解码统计、重连及 canvas 截图。
-- 11月16日本地回归通过：24项Rust测试，另1项opt-in真实二进制测试单独通过；29项Node测试、fmt、Clippy、HTTP/MJPEG冒烟、真实裸H.264假管道测试通过。真实本地H.264子管线被杀后自动恢复、SIGHUP清理通过；本地测试源不能证明Pi硬件性能。
-- 11月16日真实Pi通过：Bookworm64/aarch64、Rust1.87 release构建完成（9分06秒）。rpicam打开 `/dev/video11`，sysfs名称 `bcm2835-codec-encode`，确认硬件H.264；Mac Chromium经已有WireGuard观看真实相机，1280×720、20秒解码14.95fps，页面导航到首帧0.661秒。PNG截图、PATCH租约、pagehide/pageshow/reload、观看名额回收通过；SIGINT停止远端前台服务后TCP8090/8554/8889/9997及UDP8189释放，无rpicam/MediaMTX残留。
-- 当前待验收：Android新模式用户观看、手机后台返回/网络切换/弱网恢复、至少一小时持续运行及采集到显示延迟。0.661秒是页面导航到首帧时间，**不是采集到显示延迟**；历史Android MJPEG基础观看通过不能替代新模式验收。实际Pi证据与后续复验见[部署记录](部署记录.md)。
-
-用户已确定当前通过 SSH 前台手动启动，使用结束按 Ctrl-C 停止。程序运行期间持续采集，即使没有观众也不会暂停摄像头；退出后释放摄像头并关闭观看连接。视频自启动暂不安装或启用，保留模板供未来另行决定。
-
-旧 `config/pi.toml` 保持 MJPEG，未覆盖；新模式使用独立的 `config/pi.webrtc.local.toml`。真实Pi已运行1280×720、15fps、目标1.5Mbps、intra15（约每秒一个关键帧），FFmpeg以 `-c:v copy` 发布；目标码率不等于实测带宽。MediaMTX v1.21.4位于 `tools/mediamtx`，FFmpeg5.1.9已安装。手动启动与可复用验收命令见[WebRTC部署说明](WebRTC部署说明.md)，不据短时验收宣称服务当前仍运行。
+WebRTC 配置、启停和复验见[部署说明](WebRTC部署说明.md)，历次实测结果见[部署记录](部署记录.md)。
 
 ## 文件与执行位置
 
@@ -29,6 +19,7 @@
 | `src/media.rs` | 生成私有 MediaMTX YAML，管理 H.264 管线、故障恢复和全部子进程 | Mac 测试源或树莓派相机 |
 | `src/whep.rs` | 同源 WHEP POST、DELETE、PATCH 租约与名额回收 | Mac 或树莓派 |
 | `src/http.rs` | 按模式提供网页、MJPEG/截图和状态路由 | Mac 或树莓派 |
+| `src/gimbal.rs`、`static/gimbal.js` | 网页云台请求、互斥执行及控制交互 | 设备端服务、浏览器 |
 | `src/transport.rs` | TCP 写入无进展超时、HTTP 连接管理、有界退出 | Mac 或树莓派 |
 | `static/index.html`、`style.css`、`player.js` | 页面、画面连接、状态轮询、重连和页面生命周期 | Android 浏览器；本地可模拟逻辑 |
 | `static/webrtc.html`、`webrtc.js` | WebRTC 播放、浏览器统计、canvas 截图和会话生命周期 | 浏览器 |
@@ -53,7 +44,7 @@ cargo +stable run --locked -- --config config/mac.example.toml
 
 ## 树莓派手动运行（历史已部署的 MJPEG）
 
-源码位于 `/home/cat/cat_friend/设备端服务/catfriend-video`，通过 VS Code Remote SSH 打开该目录。历史 MJPEG 部署基于 `d0fb073`，保留 `camera_test/front.jpg`。11月19日 WebRTC 源码与相关文档纳入 Mac 本地提交，尚未推送或同步远端提交历史；此前部署时源码未提交，已按变更文件复制并核对哈希，未执行 `git pull` 或 reset。远端未跟踪的 `tests/pi_verify.py` 是不同哈希的用户版本，哈希前缀 `02a9f7d…` 未变。原MJPEG配置未改，旧二进制备份为 `target/release/catfriend-video.mjpeg-backup`。已安装 `cat` 用户级 Rust/Cargo 1.87.0；未修改shell启动文件，编译时可使用下方绝对路径。
+在树莓派进入 `/home/cat/cat_friend/设备端服务/catfriend-video`。如 shell 未加载用户级 Rust 工具链，构建时使用下方绝对路径。
 
 先检查摄像头和工具：
 
@@ -153,21 +144,8 @@ node --check static/webrtc.js
 node --test tests/webrtc.test.cjs
 ```
 
-HTTP 测试创建临时配置、启动回环服务，结束后清理；模拟相机不打开真实相机。Python 测试与 Node 网页逻辑测试仅依赖标准库。真实WebRTC冒烟 `tests/webrtc_smoke.cjs` 另需Playwright/Chromium和运行中的720p源，包含PNG截图与页面导航到首帧测量；可用于本地测试源或Pi真实相机。当次已通过数量见上方，后续以实际命令输出为准。
-
-历史MJPEG验收命令为 `python3 tests/pi_verify.py --seconds 20`，不是WebRTC验收脚本，本轮未覆盖远端用户版本。新脚本从Mac自动拥有一个SSH远端前台服务，完成浏览器检查后发送SIGINT并检查端口释放；运行前先停止用户原有视频服务，确保已有SSH认证/连接复用和WireGuard可用：
-
-```bash
-CATFRIEND_PLAYWRIGHT=/tmp/catfriend-browser/node_modules/playwright \
-  python3 tests/webrtc_pi_verify.py --seconds 20
-```
-
-该命令不是常驻启动方式，也不替代Android、一小时或采集到显示延迟验收。详细步骤见[部署说明](WebRTC部署说明.md)。
+HTTP 测试创建临时配置，启动回环服务并在结束后清理。模拟相机使用测试源。上述 Python 测试和 Node 网页逻辑测试仅依赖标准库。历史 MJPEG 的实机验收脚本为 `python3 tests/pi_verify.py --seconds 20`。WebRTC 浏览器冒烟和 Pi 短时复验见[部署说明](WebRTC部署说明.md)第 3、6 节。
 
 ## 手动运行与未来微雪环境
 
-`deploy/catfriend-video.service` 只是未来可选模板。用户已决定当前不安装、启用或自动启动视频服务，日常使用 SSH 手动启停。当前验收包括重复手动启停、Ctrl-C 后释放相机和端口、Android观看及持续运行；视频开机启动不属于本轮验收，已有WireGuard/SSH开机恢复分别记录。
-
-本服务与 `/home/cat/ugv_rpi` 分目录，采集器与视频分发独立。未来可继续使用 rpicam，或在核实官方输出后新增采集适配器。同一颗 CSI 摄像头只能由一个采集程序持有。微雪脚本可能改变共享系统、相机依赖和启动任务，需在安装前后复验。
-
-JPEG 帧接口不直接兼容 H.264/WebRTC；当前已通过独立 `media.rs`/`whep.rs` 与 WebRTC 网页实现新媒体路径，复用配置和生命周期，保留默认 MJPEG。新路径已通过真实Pi短时硬件与Mac经WireGuard浏览器验证；Android新模式、持续运行和延迟仍待验。
+日常通过 SSH 前台启停。微雪程序与视频服务切换时，先释放 CSI 摄像头。安装影响和设备切换见[设备与硬件指南](../../设备与硬件指南.md#手动运行与复验)。

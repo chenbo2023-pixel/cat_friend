@@ -1,21 +1,60 @@
 # H.264 + WebRTC 手动部署说明
 
-## 1. 当前状态与边界
+## 1. 使用范围
 
-这是 H.264/WebRTC 新模式的可复现部署与手动启停步骤。11月19日源码与相关文档纳入 Mac 本地提交，尚未推送或同步远端提交历史。11月16日真实Pi短时验证已通过，证据和后续复验由[部署记录](部署记录.md)维护；不据验收结果宣称服务当前常驻运行。
+部署顺序是本地检查、同步源码、安装必要工具、构建、前台启动和复验。已有环境可直接跳到第 5 节启动。历史部署、同步记录和实测结果见[部署记录](部署记录.md)。
 
-| 项目 | 当前状态 |
-|---|---|
-| 历史 MJPEG | Pi 已部署640×480、5fps、质量75；短时 JPEG 约1.3Mbps，Android 基础观看历史通过 |
-| 新模式实现 | `mode = "webrtc"` 已实现，默认仍为 MJPEG |
-| 本地验证 | 24项Rust通过，另1项opt-in真实二进制测试单独通过；29项Node、fmt、Clippy、HTTP/MJPEG冒烟、真实裸H.264假管道测试通过；杀死真实本地H.264子管线后自动恢复、SIGHUP清理通过 |
-| Pi 工具 | MediaMTX v1.21.4 已放在用户目录 `tools/mediamtx`；FFmpeg 5.1.9 apt 包已安装 |
-| Pi 构建与硬件 | Bookworm64/aarch64、Rust1.87 release构建完成（9分06秒）；rpicam打开 `/dev/video11`，sysfs名称 `bcm2835-codec-encode`，硬件H.264确认；实际1280×720、15fps、目标1.5Mbps、intra15，以 `-c:v copy` 发布 |
-| Mac 经 WireGuard | Chromium真实相机20秒解码14.95fps；页面导航到首帧0.661秒（不是采集到显示延迟）；PNG截图、PATCH租约、pagehide/pageshow/reload、观看名额回收通过 |
-| Pi 停止清理 | SIGINT停止远端前台服务，TCP8090/8554/8889/9997与UDP8189全部释放，无rpicam/MediaMTX残留 |
-| 用户与长期验收 | Android新模式用户观看/手机后台/网络切换/弱网、至少一小时运行和采集到显示延迟待验收 |
+### Mac 控制页预览
 
-部署顺序为本地检查→同步→安装必要工具→构建→前台运行→验收。本轮采用SSH手动启停；实际结果见[部署记录](部署记录.md)。
+当前 WebRTC 页面将完整的 16:9 视频与居中的四向轮盘放在手机竖屏首屏，实际角度与视频指标可展开「设备详情」查看。轮盘的位置独立于状态文案。配置中省略 `[gimbal]` 时，页面显示云台未启用。启用时将现有 WebRTC 配置复制为独立预览文件，再添加以下配置。当前预览使用微雪 `T=134` 的角度范围。整机实际可用行程还受支架和排线影响，待实机核对。`binary` 指向支持 `jog` 和 `stop` 的云台 CLI。[微雪固件限位](https://github.com/waveshareteam/ugv_base_general/blob/main/General_Driver/gimbal_module.h#L42-L50)
+
+```toml
+[gimbal]
+binary = "/path/to/catfriend-gimbal"
+port = "/dev/serial0"
+pan_range = [-180.0, 180.0]
+tilt_range = [-30.0, 90.0]
+step_deg = 3
+speed = 5
+acceleration = 2
+jog_speed = 600
+```
+
+保持微雪 `app.py` 停止，确认串口和摄像头没有被别的进程占用，用新构建的 `catfriend-video --config <预览文件>` 前台运行。Mac 开启 WireGuard 后按 `server.listen` 配置的地址直接打开页面，例如 `http://10.0.0.3:8090/`。控制入口只接受同源请求，串口每次处理一个请求。
+
+按住方向键时，树莓派读取一次角度以保留另一轴的位置，随后朝该方向配置边界发 `T=134`。速度字段 `SX`、`SY` 取 `jog_speed`，预览配置设为微雪板载网页的速度 600。松手时发 `T=135`，再读取实际角度。按住期间浏览器通过 `/api/gimbal/jog` 续期，树莓派在 900 毫秒未收到续期后发停止指令。`step_deg`、`speed` 和 `acceleration` 配置用于原点按及 `track` 接口。前台服务用 Ctrl-C 停止。[微雪板载方向键指令](https://github.com/waveshareteam/ugv_base_general/blob/main/General_Driver/web_page.h#L822-L873)
+
+本地集成测试使用 Chrome、MediaMTX、FFmpeg 测试画面和模拟 CLI，运行 `node tests/gimbal_browser_smoke.cjs`，并提供 `CATFRIEND_PLAYWRIGHT`（可选模块路径）和 `CATFRIEND_MEDIAMTX`（可执行文件路径）。本地测试通过不代替 Pi 实机页面验收。
+
+树莓派方向键预览在 Mac 的 `CatFriend 方向键预览` 终端通过 SSH 前台运行。用 Ctrl-C 停止。停止后或树莓派重启后，从 Mac 运行下方命令重新启动。
+
+```bash
+ssh -t cat-pi 'cd "$HOME/.local/share/catfriend/releases/waveshare-dpad-20261202" &&
+  exec ./catfriend-video/target/release/catfriend-video \
+    --config "$PWD/pi.gimbal.dpad.local.toml"'
+```
+
+若需回退到拖动摇杆版，先停下当前方向键预览，再运行旧版前台命令。
+
+```bash
+ssh -t cat-pi 'cd "$HOME/.local/share/catfriend/releases/waveshare-drag-20261202" &&
+  exec ./catfriend-video/target/release/catfriend-video \
+    --config "$PWD/pi.gimbal.official.local.toml"'
+```
+
+若驱动板重启后页面读角超时，先在 Pi 上运行 `joystick-69a6f91e` 发布目录中的 `./catfriend-gimbal/target/release/catfriend-gimbal status --enable-feedback`。若串口的 `T=1001` 帧仍无 `pan` 和 `tilt`，确保微雪 `app.py` 与预览服务均已停止，再在 Pi 上用现有微雪 Python 环境关闭自稳并选择云台模块。微雪固件仅在云台模块模式下加入两个角度字段。[微雪固件反馈与模块选择源码](https://github.com/waveshareteam/ugv_base_general/blob/main/General_Driver/ugv_advance.h#L403-L432)
+
+```bash
+~/ugv_rpi/ugv-env/bin/python - <<'PY'
+import serial
+
+with serial.Serial("/dev/serial0", 115200, exclusive=True, write_timeout=1) as port:
+    port.write(b'{"T":137,"s":0,"y":0}\n{"T":4,"cmd":2}\n')
+    port.flush()
+PY
+```
+
+确认 CLI 的 `status` 返回实际角度后再启动预览。
 
 ## 2. 管线、协议与网络
 
@@ -46,20 +85,9 @@ Mac `test_pattern` 则由 FFmpeg `testsrc2` + libx264 生成 baseline、无B帧�
 
 网页可达和媒体可达是两项独立检查：已有 WireGuard 隧道需同时承载到 Pi 的 TCP8090 与 UDP8189。媒体不经 HTTP 信令端口，当前不启用 WebRTC TCP 媒体、STUN 或 TURN，只宣告配置的私网 `media_ip`；YAML 的 `udpMaxPayloadSize` 为1200。沿用现有 WireGuard Peer、路由和云主机转发，不新增云服务、公网端口或云防火墙规则；视频仍经过星形隧道的云主机并消耗转发带宽。
 
-## 3. 本地检查与此前源码同步记录
+## 3. 本地检查与源码同步
 
-先在 Mac 项目目录完成当前源码的检查，数量以最新命令输出为准：
-
-```bash
-cd /Users/chenbo21/Desktop/cat_friend/设备端服务/catfriend-video
-cargo +stable fmt -- --check
-cargo +stable test --locked
-cargo +stable clippy --locked --all-targets -- -D warnings
-cargo +stable build --locked
-node --check static/player.js
-node --check static/webrtc.js
-node --test tests/player.test.cjs tests/webrtc.test.cjs
-```
+先在 Mac 的 `设备端服务/catfriend-video` 目录执行[视频服务 README](README.md#验证命令)中的构建与回归检查。
 
 真实媒体测试另需本机 MediaMTX v1.21.4 和带 libx264 的 FFmpeg。下方命令使用PATH中的工具；需绝对工具路径时，复制示例为独立 `config/mac.webrtc.local.toml`，仅在该文件设置路径并将运行命令的 `--config` 改为它，不修改示例或Pi基线。启动720p本地测试源：
 
@@ -78,9 +106,7 @@ CATFRIEND_PLAYWRIGHT=/tmp/catfriend-browser/node_modules/playwright \
 
 脚本默认观测10秒，核对1280×720、持续解码、PNG截图下载、pagehide/pageshow、reload、关闭页面后观看人数回零和跨源POST拒绝，并输出 `first_frame_seconds`（页面导航到首帧）。设置 `CATFRIEND_SMOKE_SECONDS=20` 可观测20秒；它不等于一小时/Android/采集到显示延迟验收。完成后Ctrl-C停止测试服务。
 
-11月16日部署时源码尚未提交，不能靠 `git pull` 获取。当时采用**变更文件逐项复制**到 `/home/cat/cat_friend/设备端服务/catfriend-video`：同时包含已修改的 Cargo.toml/Cargo.lock、Rust/网页文件和新媒体模块、配置示例及测试，复制后核对这些文件哈希；未执行 `git pull`、reset、clean 或带删除语义的目录镜像同步。11月19日 Mac 本地提交不自动改变树莓派工作树；后续同步提交历史前需先核对远端已有改动。
-
-本轮源码与独立配置已传输并核对哈希。远端未跟踪的 `tests/pi_verify.py` 是用户版本，与本地文件**哈希不同**，明确排除复制，哈希前缀 `02a9f7d…` 未变；远端其他未跟踪文件、`camera_test/front.jpg`、原MJPEG `config/pi.toml` 均保留。旧二进制已备份为 `target/release/catfriend-video.mjpeg-backup`。新验收脚本是独立的 `tests/webrtc_pi_verify.py`，不替换用户脚本；复制、构建、验收分别记录。
+同步前检查树莓派工作区和目标提交，保留树莓派现有的 `tests/pi_verify.py` 用户版、配置和本地数据。日常 Git 操作见[Mac 操作指南](../../Mac操作指南.md)。WebRTC 实机复验使用第 6 节的 `tests/webrtc_pi_verify.py`。
 
 ## 4. Pi 必要工具与固定版本
 
@@ -134,14 +160,14 @@ SHA256 校验失败即停止，不运行或安装该包。`tools/` 已忽略提�
 
 ### 4.2 FFmpeg
 
-当前Pi已安装FFmpeg5.1.9；本轮使用已有apt索引执行下方安装命令，0项升级、144项新增包（含FFmpeg及依赖）、新增磁盘占用325MB。已有工具只核对版本，不重复安装：
+已有 FFmpeg 时核对版本。缺失时在树莓派安装：
 
 ```bash
 sudo apt-get install -y --no-install-recommends ffmpeg
 /usr/bin/ffmpeg -version
 ```
 
-本轮仅新增必要apt工具及依赖，不执行apt upgrade/full-upgrade，不更新相机固件或改云端。Pi路径使用 `-c:v copy`，不要求用libx264软件重编码；libx264是Mac测试源的需求。
+Pi 路径使用 `-c:v copy`。libx264 用于 Mac 测试源。
 
 ## 5. 独立配置、构建与前台运行
 
@@ -163,7 +189,7 @@ test -f config/pi.webrtc.local.toml || \
 
 `config/*.local.toml` 已忽略提交。JPEG quality/max_frame_bytes 不参与 H.264 媒体处理；当前不会根据浏览器接收码率自动调整编码目标。
 
-11月16日已使用cat用户Rust/Cargo1.87.0和锁文件完成release构建，用时9分06秒。后续源码变更时按下方单任务重建：
+在树莓派用 `cat` 的 Rust 1.87.0 工具链及锁文件进行单任务构建：
 
 ```bash
 /home/cat/.cargo/bin/cargo +1.87.0 build --release --locked -j 1
@@ -184,7 +210,7 @@ test -f config/pi.webrtc.local.toml || \
 ./target/release/catfriend-video --config config/pi.webrtc.local.toml
 ```
 
-该Rust二进制拥有MediaMTX、rpicam、FFmpeg全部子进程，不另开常驻MediaMTX或shell推流管线；无观众也持续采集。子进程退出、`live`不就绪或字节不增长达15秒时，清理整条管线并退避重启。使用结束Ctrl-C，等待返回提示符；SIGINT/SIGTERM/SIGHUP都走退出清理。真实本地H.264子管线故障恢复和SIGHUP清理通过；Pi已实测SIGINT停止与全部端口释放，后续重复启停继续记入部署记录。不安装视频systemd自启动。
+这个入口管理 MediaMTX、rpicam 和 FFmpeg，运行期间持续采集。使用结束按 Ctrl-C，等终端返回提示符。当前采用前台手动启停，仓库中的 systemd 文件供以后选用。
 
 ## 6. 实机复验与测量口径
 
@@ -200,7 +226,7 @@ CATFRIEND_PLAYWRIGHT=/tmp/catfriend-browser/node_modules/playwright \
 
 脚本自动拥有一个远端SSH前台Rust服务，等待真实媒体健康，输出子进程/相机fd和监听信息，调用 `webrtc_smoke.cjs` 检查解码、PNG截图、页面首帧与生命周期；结束后发送SIGINT并检查TCP/UDP端口释放，日志默认在Mac `/tmp/catfriend-webrtc-pi-service.log`。它会停止自己启动的服务，**不是给用户常驻观看的启动命令**；日常观看按第5节手动SSH启动。
 
-11月16日实测结果见第1节；硬件证据为rpicam实际打开 `/dev/video11` 且对应sysfs名称 `bcm2835-codec-encode`，不是仅凭 `--codec h264` 参数推断。PATCH续租亦已验证；后续复验逐项记录，不将短时成功外推为Android或长期通过。
+复验结果记入[部署记录](部署记录.md)。需要确认硬件编码时，核对 rpicam 打开的设备和对应 sysfs 名称。
 
 ### 6.2 手动检查与未完成验收
 
@@ -214,7 +240,7 @@ CATFRIEND_PLAYWRIGHT=/tmp/catfriend-browser/node_modules/playwright \
    ```
 
 3. Android 启用已有 WireGuard，用浏览器访问同一地址，记录新模式基础观看和截图、后台返回、网络切换、弱网恢复。历史 MJPEG Android 通过不是这些项目的通过凭据。
-4. 待执行：在正常观看条件下持续至少一小时，记录断流/重连、浏览器解码帧率/接收码率、源字节进度和资源占用；用画面内外部时钟等方式单独测采集到显示延迟。首帧0.661秒不能替代该测量。
+4. 在正常观看条件下持续至少一小时，记录断流和重连、浏览器解码帧率、接收码率、源字节进度和资源占用。用画面中的外部时钟等方式单独测量采集到显示延迟。
 5. 关闭网页核对观看人数回零，采集仍继续；Ctrl-C 停止 Rust 后检查 rpicam、FFmpeg、MediaMTX 不再残留，8090/8554/8889/9997/8189 释放、相机可再次使用，再重复前台启停。
 
 网页 WebRTC 截图由 canvas 从当前 `<video>` 保存 PNG；`/snapshot.jpg` 和 `/stream.mjpg` 在该模式均返回409，不再提供旧媒体数据。
