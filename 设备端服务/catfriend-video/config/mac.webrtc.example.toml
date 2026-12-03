@@ -25,3 +25,14 @@ udp_port = 8189
 media_ip = "127.0.0.1"
 bitrate = 1500000
 keyframe_frames = 15
+
+# 可选：开启本地 fMP4 分段录像与循环清理
+# [recording]
+# dir = "/tmp/catfriend-recordings"
+# playback_listen = "127.0.0.1:8091"
+# segment_secs = 60
+# part_secs = 1
+# retention_hours = 12
+# max_bytes = 12884901888        # 12 GiB
+# min_free_bytes = 2147483648    # 2 GiB
+# cleanup_interval_secs = 60

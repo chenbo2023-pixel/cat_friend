@@ -157,6 +157,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

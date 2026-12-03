@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#141312">
+  <title>工作台 · 回放</title>
+  <style>
+    :root {
+      --bg: #141312;
+      --surface: #1d1b19;
+      --surface-2: #272420;
+      --surface-hover: #322e28;
+      --border: #332f29;
+      --text: #ece9e3;
+      --muted: #989186;
+      --accent: #b7dfc8;
+      --accent-dim: rgba(183, 223, 200, 0.22);
+      --playhead: #e2b974;
+      --danger: #e59b8c;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+    }
+    button, select {
+      font: inherit;
+      color: var(--text);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      height: 30px;
+      padding: 0 10px;
+      font-size: 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    button:hover:not(:disabled), select:hover:not(:disabled) {
+      background: var(--surface-hover);
+      border-color: #4a443b;
+    }
+    button:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+    button.active {
+      background: var(--accent-dim);
+      border-color: rgba(183, 223, 200, 0.55);
+      color: var(--accent);
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #15241c;
+      font-weight: 600;
+    }
+    button.primary:hover:not(:disabled) {
+      background: #c7e8d5;
+      border-color: #c7e8d5;
+    }
+
+    /* Top bar */
+    .topbar {
+      flex: 0 0 48px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .day-label {
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .storage-pill {
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      padding: 0 8px;
+      white-space: nowrap;
+    }
+
+    /* Main video canvas */
+    .stage {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #0c0b0a;
+      position: relative;
+      overflow: hidden;
+      user-select: none;
+    }
+    .video-stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .video-slot {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #0c0b0a;
+      transition: opacity 0.08s linear;
+    }
+    .video-slot.active {
+      opacity: 1;
+      z-index: 2;
+    }
+    .video-slot.standby {
+      opacity: 0;
+      z-index: 1;
+      pointer-events: none;
+    }
+    .hud-time {
+      position: absolute;
+      top: 14px;
+      left: 16px;
+      z-index: 5;
+      padding: 5px 10px;
+      border-radius: 6px;
+      background: rgba(12, 11, 10, 0.62);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 13px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 0.02em;
+      pointer-events: none;
+    }
+    .hud-toast {
+      position: absolute;
+      top: 14px;
+      right: 16px;
+      z-index: 5;
+      padding: 5px 10px;
+      border-radius: 6px;
+      background: rgba(12, 11, 10, 0.78);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text);
+      pointer-events: none;
+    }
+    .hud-toast.error {
+      color: var(--danger);
+      border-color: rgba(229, 155, 140, 0.4);
+    }
+    .stage-overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 6;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      background: rgba(12, 11, 10, 0.72);
+      color: var(--muted);
+      font-size: 13px;
+      pointer-events: none;
+    }
+    .spinner {
+      width: 22px;
+      height: 22px;
+      border: 2px solid var(--border);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.9s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* Bottom timeline dock */
+    .dock {
+      flex: 0 0 auto;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+    }
+    .transport {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      gap: 12px;
+      padding: 8px 16px;
+      border-bottom: 1px solid rgba(51, 47, 41, 0.7);
+    }
+    .transport-left, .transport-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .transport-right {
+      justify-content: flex-end;
+    }
+    .clock {
+      font-size: 14px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 0.03em;
+      color: var(--text);
+      text-align: center;
+    }
+    .zoom-group {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .zoom-group button {
+      border: 0;
+      border-right: 1px solid var(--border);
+      border-radius: 0;
+      height: 28px;
+      padding: 0 9px;
+      background: var(--surface-2);
+    }
+    .zoom-group button:last-child { border-right: 0; }
+    .zoom-group button.active {
+      background: var(--accent-dim);
+      color: var(--accent);
+    }
+
+    /* Timeline canvas container */
+    .timeline-wrap {
+      position: relative;
+      height: 82px;
+      width: 100%;
+      background: #171513;
+      cursor: pointer;
+      user-select: none;
+      touch-action: none;
+    }
+    .timeline-wrap.dragging {
+      cursor: grabbing;
+    }
+    #timelineCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .hover-tip {
+      position: absolute;
+      top: 6px;
+      transform: translateX(-50%);
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: #2b2722;
+      border: 1px solid #4c453b;
+      color: var(--text);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      pointer-events: none;
+      z-index: 4;
+    }
+    .hover-tip.empty {
+      color: var(--muted);
+    }
+
+    @media (max-width: 780px) {
+      .storage-pill { display: none; }
+      .transport {
+        grid-template-columns: 1fr;
+        gap: 8px;
+      }
+      .transport-left, .transport-right { justify-content: center; flex-wrap: wrap; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>工作台</h1>
+      <span class="badge">回放</span>
+      <select id="daySelect" aria-label="日期" hidden></select>
+      <span id="dayLabel" class="day-label"></span>
+    </div>
+    <div class="top-actions">
+      <span id="storagePill" class="storage-pill" title="录像存储状态"></span>
+      <button type="button" id="refreshBtn" title="刷新录像">刷新</button>
+      <button type="button" id="snapshotBtn" disabled title="截取当前画面">截图</button>
+      <button type="button" id="downloadBtn" disabled title="下载当前所在分钟原片">下载片段</button>
+    </div>
+  </header>
+
+  <main class="stage" id="stage">
+    <div class="video-stage" id="videoStage">
+      <video id="playerA" class="video-slot active" playsinline muted preload="none"></video>
+      <video id="playerB" class="video-slot standby" playsinline muted preload="none"></video>
+      <div class="hud-time" id="hudTime">--:--:--</div>
+      <div class="hud-toast" id="hudToast" hidden></div>
+      <div class="stage-overlay" id="stageOverlay">
+        <div class="spinner" id="stageSpinner"></div>
+        <span id="stageMsg">加载中</span>
+      </div>
+    </div>
+  </main>
+
+  <section class="dock" aria-label="回放时间轴">
+    <div class="transport">
+      <div class="transport-left">
+        <button type="button" id="playBtn" class="primary" disabled title="播放 / 暂停 (Space)">播放</button>
+        <button type="button" id="backBtn" disabled title="后退 10 秒">-10s</button>
+        <button type="button" id="fwdBtn" disabled title="前进 10 秒">+10s</button>
+        <select id="rateSelect" aria-label="倍速">
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1x</option>
+          <option value="2">2x</option>
+          <option value="4">4x</option>
+        </select>
+        <button type="button" id="latestBtn" disabled title="跳到最新位置">最新</button>
+      </div>
+
+      <div class="clock" id="clockDisplay">--:--:--</div>
+
+      <div class="transport-right">
+        <div class="zoom-group" role="group" aria-label="时间轴缩放">
+          <button type="button" data-span="900000">15m</button>
+          <button type="button" data-span="3600000" class="active">1h</button>
+          <button type="button" data-span="10800000">3h</button>
+          <button type="button" data-span="43200000">12h</button>
+        </div>
+        <button type="button" id="fsBtn" title="全屏 (F)">全屏</button>
+      </div>
+    </div>
+
+    <div class="timeline-wrap" id="timelineWrap">
+      <canvas id="timelineCanvas"></canvas>
+      <div class="hover-tip" id="hoverTip" hidden></div>
+    </div>
+  </section>
+
+  <script src="/playback.js"></script>
+</body>
+</html>

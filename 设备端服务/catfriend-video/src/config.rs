@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::{
     net::{IpAddr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -20,7 +20,70 @@ pub struct Config {
     pub server: Server,
     pub capture: Capture,
     pub media: Media,
+    pub recording: Option<Recording>,
     pub gimbal: Option<crate::gimbal::Config>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Recording {
+    pub dir: PathBuf,
+    pub playback_listen: SocketAddr,
+    pub segment_secs: u64,
+    pub part_secs: u64,
+    pub retention_hours: u64,
+    pub max_bytes: u64,
+    pub min_free_bytes: u64,
+    pub cleanup_interval_secs: u64,
+}
+
+impl Default for Recording {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::new(),
+            playback_listen: "127.0.0.1:8091".parse().unwrap(),
+            segment_secs: 60,
+            part_secs: 1,
+            retention_hours: 12,
+            max_bytes: 12 * 1024 * 1024 * 1024,
+            min_free_bytes: 2 * 1024 * 1024 * 1024,
+            cleanup_interval_secs: 60,
+        }
+    }
+}
+
+impl Recording {
+    pub fn validate(&self) -> Result<(), String> {
+        let dir_str = self
+            .dir
+            .to_str()
+            .ok_or_else(|| "recording.dir 必须是有效的 UTF-8 路径".to_owned())?;
+        if dir_str.trim().is_empty() {
+            return Err("recording.dir 不能为空".into());
+        }
+        if dir_str.contains('\n') || dir_str.contains('\r') || dir_str.contains('\0') {
+            return Err("recording.dir 不能包含控制字符".into());
+        }
+        if !self.playback_listen.ip().is_loopback() || self.playback_listen.port() == 0 {
+            return Err("recording.playback_listen 必须是回环地址且端口非零（仅经 SSH 转发访问）".into());
+        }
+        if !(5..=600).contains(&self.segment_secs) {
+            return Err("recording.segment_secs 必须在 5..=600 秒".into());
+        }
+        if !(1..=10).contains(&self.part_secs) || self.part_secs > self.segment_secs {
+            return Err("recording.part_secs 必须在 1..=10 秒且不得大于 segment_secs".into());
+        }
+        if !(1..=168).contains(&self.retention_hours) {
+            return Err("recording.retention_hours 必须在 1..=168 小时".into());
+        }
+        if self.max_bytes < 10 * 1024 * 1024 {
+            return Err("recording.max_bytes 至少为 10 MiB".into());
+        }
+        if !(5..=3600).contains(&self.cleanup_interval_secs) {
+            return Err("recording.cleanup_interval_secs 必须在 5..=3600 秒".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,6 +181,12 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if let Some(recording) = &self.recording {
+            if self.mode != Mode::Webrtc {
+                return Err("录像功能只在 WebRTC 模式下启用".into());
+            }
+            recording.validate()?;
+        }
         if let Some(gimbal) = &self.gimbal {
             if self.mode != Mode::Webrtc {
                 return Err("云台控制只在 WebRTC 页面启用".into());
@@ -172,13 +241,16 @@ impl Config {
         if !m.media_ip.is_loopback() && !private {
             return Err("media_ip 必须是回环或私网地址（建议 WireGuard 地址）".into());
         }
-        let ports = [
+        let mut ports = vec![
             self.server.listen.port(),
             m.rtsp_port,
             m.whep_port,
             m.api_port,
             m.udp_port,
         ];
+        if let Some(recording) = &self.recording {
+            ports.push(recording.playback_listen.port());
+        }
         if ports
             .iter()
             .enumerate()
@@ -274,5 +346,41 @@ mod tests {
     #[test]
     fn rejects_misspelled_configuration() {
         assert!(toml::from_str::<Config>("[capture]\nframerate = 5").is_err());
+    }
+
+    #[test]
+    fn validates_recording_settings_and_requires_webrtc_mode() {
+        let valid = "mode = 'webrtc'\n[recording]\ndir = '/tmp/catfriend-rec'\n";
+        let config = toml::from_str::<Config>(valid).expect("recording config must parse");
+        assert!(config.validate().is_ok());
+        let rec = config.recording.unwrap();
+        assert_eq!(rec.segment_secs, 60);
+        assert_eq!(rec.part_secs, 1);
+        assert_eq!(rec.retention_hours, 12);
+
+        // Recording is rejected in MJPEG mode.
+        let mjpeg = "mode = 'mjpeg'\n[recording]\ndir = '/tmp/catfriend-rec'\n";
+        assert!(toml::from_str::<Config>(mjpeg).unwrap().validate().is_err());
+
+        for bad in [
+            "dir = ''",
+            "dir = '   '",
+            "dir = '/tmp/rec'\nsegment_secs = 4",
+            "dir = '/tmp/rec'\nsegment_secs = 601",
+            "dir = '/tmp/rec'\npart_secs = 0",
+            "dir = '/tmp/rec'\nsegment_secs = 5\npart_secs = 6",
+            "dir = '/tmp/rec'\nretention_hours = 0",
+            "dir = '/tmp/rec'\nretention_hours = 169",
+            "dir = '/tmp/rec'\nmax_bytes = 1024",
+            "dir = '/tmp/rec'\ncleanup_interval_secs = 4",
+            "dir = '/tmp/rec'\nplayback_listen = '10.0.0.3:8091'",
+            "dir = '/tmp/rec'\nplayback_listen = '0.0.0.0:8091'",
+            "dir = '/tmp/rec'\nplayback_listen = '127.0.0.1:0'",
+            "dir = '/tmp/rec'\nplayback_listen = '127.0.0.1:8090'",
+        ] {
+            let cfg =
+                toml::from_str::<Config>(&format!("mode = 'webrtc'\n[recording]\n{bad}")).unwrap();
+            assert!(cfg.validate().is_err(), "{bad}");
+        }
     }
 }

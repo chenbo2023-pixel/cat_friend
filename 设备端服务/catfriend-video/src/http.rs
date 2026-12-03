@@ -1,15 +1,21 @@
-use crate::stream::Video;
-use crate::{config::Mode, whep::Sessions};
+use crate::{
+    config::{Mode, Recording},
+    recording,
+    stream::Video,
+    whep::Sessions,
+};
 use axum::{
     body::Body,
-    extract::State,
-    http::{header, HeaderValue, StatusCode},
+    extract::{Path as AxumPath, Query, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
 use bytes::Bytes;
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{convert::Infallible, io::SeekFrom, sync::Arc, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 #[cfg(test)]
 pub fn router(video: Arc<Video>) -> Router {
@@ -168,4 +174,694 @@ async fn mjpeg(State(video): State<Arc<Video>>) -> Response {
         )
             .into_response(),
     )
+}
+
+/// Independent desktop playback router, bound only to loopback (e.g. 127.0.0.1:8091).
+/// Never merged into the 8090 live-view router.
+pub fn playback_router(recording: Arc<Recording>) -> Router {
+    Router::new()
+        .route("/", get(playback_index))
+        .route("/playback.js", get(playback_script))
+        .route("/api/recordings", get(list_recordings))
+        .route("/api/recordings/:name", get(serve_recording).head(serve_recording))
+        .with_state(recording)
+}
+
+async fn playback_index() -> Response {
+    asset(
+        "text/html; charset=utf-8",
+        include_str!("../static/playback.html"),
+    )
+}
+
+async fn playback_script() -> Response {
+    asset(
+        "text/javascript; charset=utf-8",
+        include_str!("../static/playback.js"),
+    )
+}
+
+#[derive(Deserialize)]
+struct RecordingsQuery {
+    from: Option<i64>,
+    to: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct SegmentDto {
+    name: String,
+    start_ms: i64,
+    size_bytes: u64,
+    url: String,
+}
+
+#[derive(Serialize)]
+struct RecordingsResponse {
+    segment_secs: u64,
+    retention_hours: u64,
+    max_bytes: u64,
+    available_disk_bytes: Option<u64>,
+    total_bytes: u64,
+    segments: Vec<SegmentDto>,
+}
+
+async fn list_recordings(
+    State(rec): State<Arc<Recording>>,
+    Query(query): Query<RecordingsQuery>,
+) -> Response {
+    let dir = recording::stream_dir(&rec);
+    let scan = tokio::task::spawn_blocking(move || {
+        let segments = recording::list_segments(&dir)?;
+        let avail = recording::available_disk_bytes(&dir).ok();
+        Ok::<_, std::io::Error>((segments, avail))
+    })
+    .await;
+
+    let (all_segments, available_disk_bytes) = match scan {
+        Ok(Ok(data)) => data,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "读取录像列表失败");
+            return no_cache(
+                (StatusCode::INTERNAL_SERVER_ERROR, "读取录像目录失败").into_response(),
+            );
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "录像扫描任务失败");
+            return no_cache((StatusCode::INTERNAL_SERVER_ERROR, "内部错误").into_response());
+        }
+    };
+
+    let mut total_bytes: u64 = 0;
+    let mut segments = Vec::with_capacity(all_segments.len());
+    for seg in all_segments {
+        total_bytes = total_bytes.saturating_add(seg.size_bytes);
+        if let Some(from) = query.from {
+            if seg.start_unix_ms < from {
+                continue;
+            }
+        }
+        if let Some(to) = query.to {
+            if seg.start_unix_ms > to {
+                continue;
+            }
+        }
+        segments.push(SegmentDto {
+            url: format!("/api/recordings/{}", seg.file_name),
+            name: seg.file_name,
+            start_ms: seg.start_unix_ms,
+            size_bytes: seg.size_bytes,
+        });
+    }
+
+    no_cache(
+        Json(RecordingsResponse {
+            segment_secs: rec.segment_secs,
+            retention_hours: rec.retention_hours,
+            max_bytes: rec.max_bytes,
+            available_disk_bytes,
+            total_bytes,
+            segments,
+        })
+        .into_response(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteRange {
+    Full,
+    Partial { start: u64, end: u64 },
+    Unsatisfiable,
+}
+
+fn parse_byte_range(header_value: Option<&str>, file_len: u64) -> ByteRange {
+    let Some(raw) = header_value else {
+        return ByteRange::Full;
+    };
+    let Some(spec) = raw.trim().strip_prefix("bytes=") else {
+        return ByteRange::Full;
+    };
+    // Only single byte-range requests are supported for video seeking.
+    if spec.contains(',') {
+        return ByteRange::Unsatisfiable;
+    }
+    let Some((start_str, end_str)) = spec.trim().split_once('-') else {
+        return ByteRange::Unsatisfiable;
+    };
+    if file_len == 0 {
+        return ByteRange::Unsatisfiable;
+    }
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+    if start_str.is_empty() {
+        // Suffix range: bytes=-N
+        let Ok(suffix) = end_str.parse::<u64>() else {
+            return ByteRange::Unsatisfiable;
+        };
+        if suffix == 0 {
+            return ByteRange::Unsatisfiable;
+        }
+        let start = file_len.saturating_sub(suffix);
+        return ByteRange::Partial {
+            start,
+            end: file_len - 1,
+        };
+    }
+    let Ok(start) = start_str.parse::<u64>() else {
+        return ByteRange::Unsatisfiable;
+    };
+    if start >= file_len {
+        return ByteRange::Unsatisfiable;
+    }
+    let end = if end_str.is_empty() {
+        file_len - 1
+    } else {
+        let Ok(parsed_end) = end_str.parse::<u64>() else {
+            return ByteRange::Unsatisfiable;
+        };
+        if parsed_end < start {
+            return ByteRange::Unsatisfiable;
+        }
+        parsed_end.min(file_len - 1)
+    };
+    ByteRange::Partial { start, end }
+}
+
+#[derive(Deserialize)]
+struct ServeRecordingQuery {
+    start: Option<f64>,
+}
+
+fn recording_cache(mut response: Response, finalized: bool) -> Response {
+    let cache_value = if finalized {
+        HeaderValue::from_static("private, max-age=3600")
+    } else {
+        HeaderValue::from_static("no-store, no-cache, must-revalidate")
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, cache_value);
+    response.headers_mut().insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+async fn serve_recording(
+    State(rec): State<Arc<Recording>>,
+    AxumPath(name): AxumPath<String>,
+    Query(query): Query<ServeRecordingQuery>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    // Strict whitelist: only valid MediaMTX timestamp filenames, no path traversal.
+    let Some(start_unix_ms) = (!name.contains('/')
+        && !name.contains('\\')
+        && !name.contains(".."))
+        .then(|| recording::parse_segment_start_ms(&name))
+        .flatten()
+    else {
+        return no_cache((StatusCode::BAD_REQUEST, "非法的录像文件名").into_response());
+    };
+
+    let dir = recording::stream_dir(&rec);
+    let path = dir.join(&name);
+
+    if let Some(start_secs) = query.start {
+        let dir_for_scan = dir.clone();
+        let path_for_scan = path.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            let finalized = recording::is_segment_finalized(&dir_for_scan, start_unix_ms);
+            let index = recording::index_fmp4(&path_for_scan)?;
+            Ok::<_, std::io::Error>((finalized, index))
+        })
+        .await;
+
+        match scan {
+            Ok(Ok((finalized, Some(idx)))) => {
+                if let Some((frag_offset, rel_offset_sec)) = idx.seek_fragment(start_secs) {
+                    let mut file = match tokio::fs::File::open(&path).await {
+                        Ok(file) => file,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            return no_cache(
+                                (StatusCode::NOT_FOUND, "录像分段不存在或已被清理").into_response(),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(path = %path.display(), error = %err, "打开录像分段失败");
+                            return no_cache(
+                                (StatusCode::INTERNAL_SERVER_ERROR, "读取录像失败").into_response(),
+                            );
+                        }
+                    };
+                    let init_len = idx.init_end;
+                    let tail_len = idx.file_len.saturating_sub(frag_offset);
+                    let total_len = init_len.saturating_add(tail_len);
+                    let body = if method == Method::HEAD {
+                        Body::empty()
+                    } else {
+                        let stream = async_stream::stream! {
+                            let mut buf = vec![0u8; 64 * 1024];
+                            // 1. Stream init segment [0..init_len) (ftyp + moov)
+                            let mut remaining = init_len;
+                            while remaining > 0 {
+                                let to_read = (remaining as usize).min(buf.len());
+                                match file.read(&mut buf[..to_read]).await {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        remaining -= n as u64;
+                                        yield Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&buf[..n]));
+                                    }
+                                    Err(err) => {
+                                        yield Err(err);
+                                        return;
+                                    }
+                                }
+                            }
+                            // 2. Jump directly to target moof offset if skipping earlier fragments
+                            if frag_offset > init_len {
+                                if let Err(err) = file.seek(SeekFrom::Start(frag_offset)).await {
+                                    yield Err(err);
+                                    return;
+                                }
+                            }
+                            // 3. Stream from target moof to indexed EOF
+                            let mut tail_rem = tail_len;
+                            while tail_rem > 0 {
+                                let to_read = (tail_rem as usize).min(buf.len());
+                                match file.read(&mut buf[..to_read]).await {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        tail_rem -= n as u64;
+                                        yield Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&buf[..n]));
+                                    }
+                                    Err(err) => {
+                                        yield Err(err);
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        Body::from_stream(stream)
+                    };
+
+                    let mut response = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "video/mp4")
+                        .header(header::CONTENT_LENGTH, total_len.to_string())
+                        .header("x-media-base-sec", format!("{:.6}", idx.media_base_secs()))
+                        .header("x-stream-offset-sec", format!("{:.6}", rel_offset_sec))
+                        .body(body)
+                        .unwrap();
+                    if let Some(dur) = idx.duration_secs {
+                        if let Ok(val) = HeaderValue::from_str(&format!("{dur:.6}")) {
+                            response.headers_mut().insert("x-segment-duration-sec", val);
+                        }
+                    }
+                    if let Some(codec) = idx.codec {
+                        if let Ok(val) = HeaderValue::from_str(&codec) {
+                            response.headers_mut().insert("x-video-codec", val);
+                        }
+                    }
+                    return recording_cache(response, finalized);
+                }
+            }
+            Ok(Ok((_, None))) => {
+                // Not a fragmented MP4 yet (or empty); fall through to regular file serving.
+            }
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return no_cache(
+                    (StatusCode::NOT_FOUND, "录像分段不存在或已被清理").into_response(),
+                );
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(path = %path.display(), error = %err, "索引录像分段失败");
+                return no_cache(
+                    (StatusCode::INTERNAL_SERVER_ERROR, "读取录像失败").into_response(),
+                );
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "录像索引任务失败");
+                return no_cache((StatusCode::INTERNAL_SERVER_ERROR, "内部错误").into_response());
+            }
+        }
+    }
+
+    let dir_for_finalized = dir.clone();
+    let finalized = tokio::task::spawn_blocking(move || {
+        recording::is_segment_finalized(&dir_for_finalized, start_unix_ms)
+    })
+    .await
+    .unwrap_or(false);
+
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return no_cache((StatusCode::NOT_FOUND, "录像分段不存在或已被清理").into_response());
+        }
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "打开录像分段失败");
+            return no_cache((StatusCode::INTERNAL_SERVER_ERROR, "读取录像失败").into_response());
+        }
+    };
+
+    let metadata = match file.metadata().await {
+        Ok(meta) if meta.is_file() => meta,
+        _ => return no_cache((StatusCode::NOT_FOUND, "录像分段不存在").into_response()),
+    };
+    let file_len = metadata.len();
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+
+    let (status, start, length, content_range) = match parse_byte_range(range_header, file_len) {
+        ByteRange::Full => (StatusCode::OK, 0, file_len, None),
+        ByteRange::Partial { start, end } => (
+            StatusCode::PARTIAL_CONTENT,
+            start,
+            end - start + 1,
+            Some(format!("bytes {start}-{end}/{file_len}")),
+        ),
+        ByteRange::Unsatisfiable => {
+            let mut resp = (StatusCode::RANGE_NOT_SATISFIABLE, "请求范围无效").into_response();
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes */{file_len}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, val);
+            }
+            return no_cache(resp);
+        }
+    };
+
+    if start > 0 {
+        if let Err(err) = file.seek(SeekFrom::Start(start)).await {
+            tracing::warn!(path = %path.display(), error = %err, "定位录像分段失败");
+            return no_cache((StatusCode::INTERNAL_SERVER_ERROR, "读取录像失败").into_response());
+        }
+    }
+
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        let stream = async_stream::stream! {
+            let mut remaining = length;
+            let mut buf = vec![0u8; 64 * 1024];
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                match file.read(&mut buf[..to_read]).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        remaining -= n as u64;
+                        yield Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&buf[..n]));
+                    }
+                    Err(err) => {
+                        yield Err(err);
+                        break;
+                    }
+                }
+            }
+        };
+        Body::from_stream(stream)
+    };
+
+    let mut response = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, length.to_string())
+        .body(body)
+        .unwrap();
+    if let Some(cr) = content_range {
+        if let Ok(val) = HeaderValue::from_str(&cr) {
+            response.headers_mut().insert(header::CONTENT_RANGE, val);
+        }
+    }
+    recording_cache(response, finalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Config, transport};
+    use std::io::Write;
+    use tempfile::TempDir;
+    use tokio::sync::watch;
+
+    #[test]
+    fn parses_http_byte_ranges() {
+        assert_eq!(parse_byte_range(None, 100), ByteRange::Full);
+        assert_eq!(
+            parse_byte_range(Some("bytes=0-9"), 100),
+            ByteRange::Partial { start: 0, end: 9 }
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=50-"), 100),
+            ByteRange::Partial { start: 50, end: 99 }
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=90-500"), 100),
+            ByteRange::Partial { start: 90, end: 99 }
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=-10"), 100),
+            ByteRange::Partial { start: 90, end: 99 }
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=100-120"), 100),
+            ByteRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=20-10"), 100),
+            ByteRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=0-1, 2-3"), 100),
+            ByteRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=0-0"), 0),
+            ByteRange::Unsatisfiable
+        );
+    }
+
+    #[tokio::test]
+    async fn playback_router_serves_list_range_and_isolates_live_router() {
+        let tmp = TempDir::new().unwrap();
+        let rec = Arc::new(Recording {
+            dir: tmp.path().to_path_buf(),
+            ..Recording::default()
+        });
+        recording::ensure_dir(&rec).unwrap();
+        let live = recording::stream_dir(&rec);
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let seg1 = "2026-12-03_10-00-00-000000.mp4";
+        let seg2 = "2026-12-03_10-01-00-000000.mp4";
+        std::fs::File::create(live.join(seg1))
+            .unwrap()
+            .write_all(payload)
+            .unwrap();
+        std::fs::File::create(live.join(seg2))
+            .unwrap()
+            .write_all(b"second-segment")
+            .unwrap();
+
+        let pb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pb_addr = pb_listener.local_addr().unwrap();
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let pb_task = tokio::spawn(transport::serve(
+            pb_listener,
+            playback_router(rec),
+            Duration::from_secs(5),
+            stop_rx.clone(),
+        ));
+        let video = Video::new(Config::default());
+        let live_task = tokio::spawn(transport::serve(
+            live_listener,
+            router(video),
+            Duration::from_secs(5),
+            stop_rx,
+        ));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Live router (8090) must NOT expose playback endpoints.
+        let live_resp = client
+            .get(format!("http://{live_addr}/api/recordings"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(live_resp.status(), StatusCode::NOT_FOUND);
+
+        // 2. Playback page & script load.
+        let html = client
+            .get(format!("http://{pb_addr}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(html.status(), StatusCode::OK);
+        assert!(html.text().await.unwrap().contains("playback.js"));
+
+        // 3. List segments & filter by time window.
+        let list: serde_json::Value = client
+            .get(format!("http://{pb_addr}/api/recordings"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list["segments"].as_array().unwrap().len(), 2);
+        let seg2_ms = list["segments"][1]["start_ms"].as_i64().unwrap();
+        let filtered: serde_json::Value = client
+            .get(format!("http://{pb_addr}/api/recordings?from={seg2_ms}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(filtered["segments"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["segments"][0]["name"], seg2);
+
+        // 4. Range request returns 206 with exact slice and headers.
+        let partial = client
+            .get(format!("http://{pb_addr}/api/recordings/{seg1}"))
+            .header(header::RANGE, "bytes=10-19")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(partial.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(
+            partial.headers()[header::CACHE_CONTROL],
+            "private, max-age=3600"
+        );
+        assert_eq!(
+            partial.headers()[header::CONTENT_RANGE],
+            format!("bytes 10-19/{}", payload.len())
+        );
+        assert_eq!(partial.bytes().await.unwrap().as_ref(), &payload[10..20]);
+
+        // 5. HEAD request returns metadata with empty body.
+        let head = client
+            .head(format!("http://{pb_addr}/api/recordings/{seg1}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()[header::CONTENT_LENGTH],
+            payload.len().to_string()
+        );
+        assert!(head.bytes().await.unwrap().is_empty());
+
+        // 6. Out-of-bounds range returns 416.
+        let bad_range = client
+            .get(format!("http://{pb_addr}/api/recordings/{seg1}"))
+            .header(header::RANGE, "bytes=999-1000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // 7. Invalid filename / traversal attempt is rejected.
+        let bad_name = client
+            .get(format!("http://{pb_addr}/api/recordings/..%2Fsecret.mp4"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_name.status(), StatusCode::BAD_REQUEST);
+
+        // 8. Newest active segment stays no-store.
+        let newest_resp = client
+            .get(format!("http://{pb_addr}/api/recordings/{seg2}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            newest_resp.headers()[header::CACHE_CONTROL],
+            "no-store, no-cache, must-revalidate"
+        );
+
+        stop_tx.send_replace(true);
+        pb_task.await.unwrap().unwrap();
+        live_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn playback_start_query_streams_init_plus_target_fragment() {
+        fn mk_box(t: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut v = Vec::with_capacity(8 + body.len());
+            v.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            v.extend_from_slice(t);
+            v.extend_from_slice(body);
+            v
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let rec = Arc::new(Recording {
+            dir: tmp.path().to_path_buf(),
+            ..Recording::default()
+        });
+        recording::ensure_dir(&rec).unwrap();
+        let live = recording::stream_dir(&rec);
+
+        let ftyp = mk_box(b"ftyp", b"isom\0\0\x02\0isommp41");
+        let mut mdhd_body = vec![0u8; 24];
+        mdhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        let mdia = mk_box(b"mdia", &mk_box(b"mdhd", &mdhd_body));
+        let moov = mk_box(b"moov", &mk_box(b"trak", &mdia));
+        let mut init = Vec::new();
+        init.extend_from_slice(&ftyp);
+        init.extend_from_slice(&moov);
+
+        let make_frag = |dt_ms: u32, data: &[u8]| {
+            let mut tfdt_body = vec![0u8; 8];
+            tfdt_body[4..8].copy_from_slice(&dt_ms.to_be_bytes());
+            let moof = mk_box(b"moof", &mk_box(b"traf", &mk_box(b"tfdt", &tfdt_body)));
+            let mdat = mk_box(b"mdat", data);
+            [moof, mdat].concat()
+        };
+        let frag0 = make_frag(0, b"AAAA-frag0-data");
+        let frag1 = make_frag(1000, b"BBBB-frag1-data");
+        let frag2 = make_frag(2000, b"CCCC-frag2-data");
+
+        let mut full_fmp4 = Vec::new();
+        full_fmp4.extend_from_slice(&init);
+        full_fmp4.extend_from_slice(&frag0);
+        full_fmp4.extend_from_slice(&frag1);
+        full_fmp4.extend_from_slice(&frag2);
+
+        let seg1 = "2026-12-03_10-00-00-000000.mp4";
+        let seg2 = "2026-12-03_10-01-00-000000.mp4";
+        std::fs::write(live.join(seg1), &full_fmp4).unwrap();
+        std::fs::write(live.join(seg2), &full_fmp4).unwrap();
+
+        let pb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pb_addr = pb_listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let pb_task = tokio::spawn(transport::serve(
+            pb_listener,
+            playback_router(rec),
+            Duration::from_secs(5),
+            stop_rx,
+        ));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://{pb_addr}/api/recordings/{seg1}?start=1.4"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-stream-offset-sec"], "1.000000");
+        assert_eq!(resp.headers()["x-media-base-sec"], "0.000000");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, max-age=3600");
+
+        let body = resp.bytes().await.unwrap();
+        let expected = [init.as_slice(), frag1.as_slice(), frag2.as_slice()].concat();
+        assert_eq!(body.as_ref(), expected.as_slice());
+
+        stop_tx.send_replace(true);
+        pb_task.await.unwrap().unwrap();
+    }
 }

@@ -15,6 +15,7 @@ tempfile = "=3.19.1"
 uuid = { version = "=1.16.0", features = ["v4", "serde"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"

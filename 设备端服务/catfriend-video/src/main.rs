@@ -4,6 +4,7 @@ mod frame;
 mod gimbal;
 mod http;
 mod media;
+mod recording;
 mod stream;
 mod transport;
 mod whep;
@@ -27,9 +28,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("用法：catfriend-video --config <TOML文件>".into()),
     };
     let config = config::Config::load(&path)?;
+    if let Some(recording) = &config.recording {
+        recording::ensure_dir(recording)?;
+    }
     let write_timeout = Duration::from_millis(config.server.write_timeout_ms);
     let listener = tokio::net::TcpListener::bind(config.server.listen).await?;
-    tracing::info!(address = %listener.local_addr()?, source = ?config.capture.source, "设备端视频服务启动");
+    let playback_listener = match &config.recording {
+        Some(recording) => Some(tokio::net::TcpListener::bind(recording.playback_listen).await?),
+        None => None,
+    };
+    tracing::info!(
+        address = %listener.local_addr()?,
+        playback = ?playback_listener.as_ref().and_then(|l| l.local_addr().ok()),
+        source = ?config.capture.source,
+        recording = config.recording.is_some(),
+        "设备端视频服务启动"
+    );
+    let recording_config = config.recording.clone();
     let video = stream::Video::new(config);
     let sessions = whep::Sessions::new(video.clone());
     let gimbal = gimbal::Control::new(video.clone());
@@ -38,6 +53,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let session_task = tokio::spawn(sessions.run(stop_sender.subscribe()));
     let gimbal_stop = stop_sender.subscribe();
     let gimbal_task = tokio::spawn(async move { gimbal.watch_jog(gimbal_stop).await });
+    let mut playback_task = tokio::spawn({
+        let mut stop = stop_sender.subscribe();
+        let rec = recording_config.clone();
+        async move {
+            match (playback_listener, rec) {
+                (Some(listener), Some(recording)) => {
+                    let playback_app = http::playback_router(std::sync::Arc::new(recording));
+                    transport::serve(listener, playback_app, write_timeout, stop).await
+                }
+                _ => {
+                    loop {
+                        if *stop.borrow_and_update() || stop.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+    });
+    let mut cleanup_task = tokio::spawn({
+        let mut stop = stop_sender.subscribe();
+        async move {
+            match recording_config {
+                Some(recording) => recording::run(recording, stop).await,
+                None => loop {
+                    if *stop.borrow_and_update() || stop.changed().await.is_err() {
+                        break;
+                    }
+                },
+            }
+        }
+    });
     let mut capture_task = tokio::spawn({
         let video = video.clone();
         async move {
@@ -54,8 +102,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             stop_sender.send_replace(true);
             result
         },
+        result = &mut playback_task => {
+            tracing::error!(?result, "回放服务提前结束，停止服务");
+            stop_sender.send_replace(true);
+            server.await
+        },
         result = &mut capture_task => {
             tracing::error!(?result, "采集任务提前结束，停止服务");
+            stop_sender.send_replace(true);
+            server.await
+        },
+        result = &mut cleanup_task => {
+            tracing::error!(?result, "录像清理任务提前结束，停止服务以防磁盘写满");
             stop_sender.send_replace(true);
             server.await
         },
@@ -70,6 +128,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     video.set_state(stream::CaptureState::Stopped, None);
     if !capture_task.is_finished() {
         let _ = capture_task.await;
+    }
+    if !cleanup_task.is_finished() {
+        let _ = cleanup_task.await;
+    }
+    if !playback_task.is_finished() {
+        let _ = playback_task.await;
     }
     let _ = session_task.await;
     let _ = gimbal_task.await;

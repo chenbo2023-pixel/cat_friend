@@ -25,6 +25,21 @@ use tokio::{
 pub fn config_yaml(config: &Config) -> String {
     let m = &config.media;
     let udp = SocketAddr::new(m.media_ip, m.udp_port);
+    let record_section = match &config.recording {
+        Some(rec) => format!(
+            r#"    record: true
+    recordPath: "{path}"
+    recordFormat: fmp4
+    recordPartDuration: {part}s
+    recordSegmentDuration: {seg}s
+    recordDeleteAfter: 0s
+"#,
+            path = crate::recording::record_path_template(rec),
+            part = rec.part_secs,
+            seg = rec.segment_secs,
+        ),
+        None => String::new(),
+    };
     format!(
         r#"logLevel: warn
 logDestinations: [stdout]
@@ -66,7 +81,7 @@ paths:
     source: publisher
     overridePublisher: false
     maxReaders: {readers}
-"#,
+{record_section}"#,
         api = m.api_port,
         rtsp = m.rtsp_port,
         whep = m.whep_port,
@@ -223,6 +238,16 @@ impl Resources {
             .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        unsafe {
+            // Ensure child processes (especially MediaMTX) exit if parent is SIGKILLed.
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let child = command
             .spawn()
             .map_err(|e| format!("启动 {name} 失败：{e}"))?;
@@ -256,13 +281,50 @@ impl Resources {
         }
     }
 
+    #[cfg(unix)]
+    fn term_children_reverse(&self) {
+        // Signal upstream producers (ffmpeg/rpicam) before mediamtx so it can flush the active fMP4 segment.
+        for (_, child) in self.children.iter().rev() {
+            if let Some(pid) = child.id() {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                }
+            }
+        }
+    }
+
     async fn cleanup(&mut self) {
-        self.kill_all();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        for (name, child) in &mut self.children {
-            match tokio::time::timeout_at(deadline, child.wait()).await {
-                Ok(Ok(_)) => {}
-                result => tracing::warn!(child = name, ?result, "media child reap failed"),
+        #[cfg(unix)]
+        {
+            self.term_children_reverse();
+            let graceful_deadline = Instant::now() + Duration::from_millis(2500);
+            for (name, child) in self.children.iter_mut().rev() {
+                match tokio::time::timeout_at(graceful_deadline, child.wait()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(child = name, error = %err, "media child graceful wait failed");
+                    }
+                    Err(_) => {
+                        let _ = child.start_kill();
+                        match tokio::time::timeout(Duration::from_millis(500), child.wait()).await {
+                            Ok(Ok(_)) => {}
+                            result => {
+                                tracing::warn!(child = name, ?result, "media child force reap failed");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.kill_all();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            for (name, child) in &mut self.children {
+                match tokio::time::timeout_at(deadline, child.wait()).await {
+                    Ok(Ok(_)) => {}
+                    result => tracing::warn!(child = name, ?result, "media child reap failed"),
+                }
             }
         }
         // After kill/reap, allow pipe readers to consume their buffered tail.
@@ -457,6 +519,9 @@ pub async fn run(video: Arc<Video>, mut stop: watch::Receiver<bool>) {
     while !*stop.borrow() && stop.has_changed().is_ok() && !video.stopped() {
         video.set_state(CaptureState::Starting, None);
         let result = (|| -> Result<Pipeline, String> {
+            if let Some(recording) = &video.config.recording {
+                crate::recording::ensure_dir(recording)?;
+            }
             let mut yaml = tempfile::Builder::new()
                 .prefix("catfriend-mediamtx-")
                 .suffix(".yml")
@@ -539,6 +604,30 @@ mod tests {
             assert!(yaml.contains(expected), "missing {expected}");
         }
         assert!(!yaml.contains("ips: []"));
+        assert!(!yaml.contains("record: true"));
+    }
+
+    #[test]
+    fn yaml_enables_fmp4_recording_when_configured() {
+        let mut config = Config {
+            mode: crate::config::Mode::Webrtc,
+            ..Config::default()
+        };
+        config.recording = Some(crate::config::Recording {
+            dir: std::path::PathBuf::from("/var/lib/catfriend/recordings"),
+            ..crate::config::Recording::default()
+        });
+        let yaml = config_yaml(&config);
+        for expected in [
+            "record: true",
+            "recordPath: \"/var/lib/catfriend/recordings/%path/%Y-%m-%d_%H-%M-%S-%f\"",
+            "recordFormat: fmp4",
+            "recordPartDuration: 1s",
+            "recordSegmentDuration: 60s",
+            "recordDeleteAfter: 0s",
+        ] {
+            assert!(yaml.contains(expected), "missing {expected}");
+        }
     }
 
     #[test]
