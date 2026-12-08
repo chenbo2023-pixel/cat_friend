@@ -32,6 +32,7 @@ keyframe_frames = 15
 # 可选：开启本地 fMP4 分段录像与 12 小时/容量循环清理
 # [recording]
 # dir = "/home/cat/recordings"
+# db_path = "/home/cat/recordings/catfriend.db"  # 可选，默认 <dir>/catfriend.db
 # playback_listen = "127.0.0.1:8091"
 # segment_secs = 60
 # part_secs = 1

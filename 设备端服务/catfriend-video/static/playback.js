@@ -28,8 +28,23 @@
   const ctx = canvas.getContext('2d');
   const hoverTip = document.getElementById('hoverTip');
 
+  const overlayCanvas = document.getElementById('overlayCanvas');
+  const overlayCtx = overlayCanvas.getContext('2d');
+  const overlayToggleBtn = document.getElementById('overlayToggleBtn');
+  const eventsToggleBtn = document.getElementById('eventsToggleBtn');
+  const eventsPanel = document.getElementById('eventsPanel');
+  const eventsCount = document.getElementById('eventsCount');
+  const eventsList = document.getElementById('eventsList');
+
   // Playback state
   let segments = []; // [{ name, start_ms, end_ms, size_bytes, url }]
+  let events = [];   // [{ id, event_type, model, start_ms, end_ms, confidence, meta_json }]
+  const annotationsCache = new Map();   // event_id -> Annotation[]
+  const annotationsLoading = new Set(); // event_id
+  let showOverlay = true;
+  let showEventsPanel = true;
+  let activeEventId = null;
+  let overlayRafId = null;
   let segmentSecs = 60;
   let activeSlot = playerA;
   let standbySlot = playerB;
@@ -375,6 +390,280 @@
     playBtn.textContent = playing ? '暂停' : '播放';
   }
 
+  function formatDuration(ms) {
+    const secs = Math.max(0, Math.round(ms / 1000));
+    if (secs < 60) return `${secs}s`;
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return s > 0 ? `${m}m${s}s` : `${m}m`;
+  }
+
+  function eventEndMs(ev) {
+    return ev.end_ms != null ? ev.end_ms : ev.start_ms + 1000;
+  }
+
+  function findEventAt(ms, marginMs = 0) {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (ms >= ev.start_ms - marginMs && ms <= eventEndMs(ev) + marginMs) {
+        return ev;
+      }
+    }
+    return null;
+  }
+
+  async function ensureAnnotations(eventId) {
+    if (annotationsCache.has(eventId) || annotationsLoading.has(eventId)) return;
+    annotationsLoading.add(eventId);
+    try {
+      const res = await fetch(`/api/events/${eventId}/annotations`, { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      const list = Array.isArray(data.annotations) ? data.annotations : [];
+      list.sort((a, b) => a.ts_ms - b.ts_ms);
+      annotationsCache.set(eventId, list);
+      drawOverlay();
+    } catch (_) {
+      // Ignore transient fetch errors; will retry on next seek/refresh.
+    } finally {
+      annotationsLoading.delete(eventId);
+    }
+  }
+
+  function renderEventsList() {
+    eventsCount.textContent = String(events.length);
+    eventsToggleBtn.textContent = `事件 (${events.length})`;
+    if (events.length === 0) {
+      eventsList.innerHTML = '<div class="events-empty">暂无检测事件<br>检测到猫咪后会自动显示在这里</div>';
+      return;
+    }
+    eventsList.innerHTML = '';
+    // Show newest events first.
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      const end = eventEndMs(ev);
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'event-card' + (ev.id === activeEventId ? ' active' : '');
+      card.dataset.eventId = String(ev.id);
+
+      const top = document.createElement('div');
+      top.className = 'event-card-top';
+      const rangeSpan = document.createElement('span');
+      rangeSpan.textContent = `${formatTime(ev.start_ms)} – ${formatTime(end)}`;
+      const durSpan = document.createElement('span');
+      durSpan.className = 'event-card-dur';
+      durSpan.textContent = formatDuration(end - ev.start_ms);
+      top.append(rangeSpan, durSpan);
+      card.appendChild(top);
+
+      const meta = document.createElement('div');
+      meta.className = 'event-card-meta';
+      const confText = ev.confidence != null ? `置信度 ${Math.round(ev.confidence * 100)}%` : ev.model;
+      const frames = ev.meta_json && ev.meta_json.frames ? `${ev.meta_json.frames} 帧` : formatDate(ev.start_ms);
+      const leftMeta = document.createElement('span');
+      leftMeta.textContent = confText;
+      const rightMeta = document.createElement('span');
+      rightMeta.textContent = frames;
+      meta.append(leftMeta, rightMeta);
+      card.appendChild(meta);
+
+      if (ev.meta_json && typeof ev.meta_json.summary === 'string' && ev.meta_json.summary.trim()) {
+        const summary = document.createElement('div');
+        summary.className = 'event-card-summary';
+        summary.textContent = ev.meta_json.summary.trim();
+        card.appendChild(summary);
+      }
+
+      card.addEventListener('click', () => {
+        ensureAnnotations(ev.id);
+        const jumpMs = Math.max(ev.start_ms - 1000, segments[0] ? segments[0].start_ms : ev.start_ms);
+        if (viewSpanMs > 3600 * 1000) {
+          setViewSpan(3600 * 1000, ev.start_ms);
+        }
+        seekToMs(jumpMs, true);
+      });
+
+      eventsList.appendChild(card);
+    }
+  }
+
+  function syncActiveEventCard() {
+    const hit = playheadMs ? findEventAt(playheadMs, 1500) : null;
+    const nextId = hit ? hit.id : null;
+    if (nextId !== activeEventId) {
+      activeEventId = nextId;
+      const cards = eventsList.querySelectorAll('.event-card');
+      cards.forEach((c) => {
+        c.classList.toggle('active', Number(c.dataset.eventId) === activeEventId);
+      });
+    }
+    if (hit) {
+      ensureAnnotations(hit.id);
+    }
+  }
+
+  function getVideoRenderRect(videoEl, containerW, containerH) {
+    const vw = videoEl.videoWidth;
+    const vh = videoEl.videoHeight;
+    if (!vw || !vh || !containerW || !containerH) return null;
+    const scale = Math.min(containerW / vw, containerH / vh);
+    const rw = vw * scale;
+    const rh = vh * scale;
+    return {
+      x: (containerW - rw) * 0.5,
+      y: (containerH - rh) * 0.5,
+      w: rw,
+      h: rh,
+    };
+  }
+
+  function drawOverlay() {
+    const dpr = window.devicePixelRatio || 1;
+    const cw = videoStage.clientWidth;
+    const ch = videoStage.clientHeight;
+    if (cw <= 0 || ch <= 0) return;
+
+    if (overlayCanvas.width !== Math.round(cw * dpr) || overlayCanvas.height !== Math.round(ch * dpr)) {
+      overlayCanvas.width = Math.round(cw * dpr);
+      overlayCanvas.height = Math.round(ch * dpr);
+    }
+    overlayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    overlayCtx.clearRect(0, 0, cw, ch);
+
+    if (!showOverlay || !playheadMs) return;
+    const rect = getVideoRenderRect(activeSlot, cw, ch);
+    if (!rect) return;
+
+    const hit = findEventAt(playheadMs, 2000);
+    if (!hit) return;
+    const anns = annotationsCache.get(hit.id);
+    if (!anns || anns.length === 0) {
+      ensureAnnotations(hit.id);
+      return;
+    }
+
+    // 1. Draw trajectory trail up to playheadMs (break line on large time gap or camera movement).
+    const trail = [];
+    for (let i = 0; i < anns.length; i++) {
+      const a = anns[i];
+      if (a.ts_ms > playheadMs + 300) break;
+      const cx = a.extra_json && typeof a.extra_json.cx === 'number' ? a.extra_json.cx : (a.x + a.w * 0.5);
+      const cy = a.extra_json && typeof a.extra_json.cy === 'number' ? a.extra_json.cy : (a.y + a.h * 0.5);
+      const moving = Boolean(a.extra_json && a.extra_json.camera_moving);
+      trail.push({
+        ts_ms: a.ts_ms,
+        px: rect.x + cx * rect.w,
+        py: rect.y + cy * rect.h,
+        moving,
+      });
+    }
+
+    if (trail.length >= 2) {
+      overlayCtx.lineCap = 'round';
+      overlayCtx.lineJoin = 'round';
+      for (let i = 1; i < trail.length; i++) {
+        const prev = trail[i - 1];
+        const curr = trail[i];
+        if (prev.moving || curr.moving || (curr.ts_ms - prev.ts_ms) > 4000) continue;
+        const alpha = 0.22 + 0.72 * (i / trail.length);
+        overlayCtx.strokeStyle = `rgba(240, 173, 94, ${alpha.toFixed(2)})`;
+        overlayCtx.lineWidth = 2.5;
+        overlayCtx.beginPath();
+        overlayCtx.moveTo(prev.px, prev.py);
+        overlayCtx.lineTo(curr.px, curr.py);
+        overlayCtx.stroke();
+      }
+      const lastPt = trail[trail.length - 1];
+      overlayCtx.fillStyle = '#f0ad5e';
+      overlayCtx.beginPath();
+      overlayCtx.arc(lastPt.px, lastPt.py, 4, 0, Math.PI * 2);
+      overlayCtx.fill();
+    }
+
+    // 2. Find closest annotation near current playheadMs (within 1.2s) and draw bounding box.
+    let best = null;
+    let bestDiff = Infinity;
+    for (let i = 0; i < anns.length; i++) {
+      const diff = Math.abs(anns[i].ts_ms - playheadMs);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = anns[i];
+      }
+    }
+    if (!best || bestDiff > 1200) return;
+
+    const bx = rect.x + best.x * rect.w;
+    const by = rect.y + best.y * rect.h;
+    const bw = best.w * rect.w;
+    const bh = best.h * rect.h;
+
+    overlayCtx.save();
+    overlayCtx.strokeStyle = '#f0ad5e';
+    overlayCtx.lineWidth = 2.2;
+    overlayCtx.fillStyle = 'rgba(240, 173, 94, 0.10)';
+    overlayCtx.fillRect(bx, by, bw, bh);
+    overlayCtx.strokeRect(bx, by, bw, bh);
+
+    const confPct = best.confidence != null ? ` ${Math.round(best.confidence * 100)}%` : '';
+    const tagText = `${best.label}${confPct}`;
+    overlayCtx.font = '600 12px -apple-system, BlinkMacSystemFont, sans-serif';
+    const textW = overlayCtx.measureText(tagText).width;
+    const tagH = 20;
+    const tagW = textW + 10;
+    const tagX = Math.max(rect.x, Math.min(rect.x + rect.w - tagW, bx));
+    const tagY = by - tagH >= rect.y ? by - tagH : by;
+
+    overlayCtx.fillStyle = 'rgba(240, 173, 94, 0.92)';
+    overlayCtx.fillRect(tagX, tagY, tagW, tagH);
+    overlayCtx.fillStyle = '#141312';
+    overlayCtx.textBaseline = 'middle';
+    overlayCtx.fillText(tagText, tagX + 5, tagY + tagH * 0.5);
+    overlayCtx.restore();
+  }
+
+  function startOverlayLoop() {
+    if (overlayRafId !== null) return;
+    const tick = () => {
+      if (activeSlot.paused || activeSlot.ended) {
+        overlayRafId = null;
+        drawOverlay();
+        return;
+      }
+      if (currentIdx >= 0 && segments[currentIdx] && dragMode !== 'scrub') {
+        const t = activeSlot.currentTime;
+        if (Number.isFinite(t)) {
+          playheadMs = segments[currentIdx].start_ms + Math.round(t * 1000);
+          syncActiveEventCard();
+          drawOverlay();
+        }
+      }
+      overlayRafId = requestAnimationFrame(tick);
+    };
+    overlayRafId = requestAnimationFrame(tick);
+  }
+
+  async function loadEvents() {
+    try {
+      let url = '/api/events?limit=1000';
+      if (segments.length > 0) {
+        const from = segments[0].start_ms - 60 * 1000;
+        const to = segments[segments.length - 1].end_ms + 60 * 1000;
+        url += `&from=${from}&to=${to}`;
+      }
+      const res = await fetch(url, { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      events = Array.isArray(data.events) ? data.events : [];
+      renderEventsList();
+      syncActiveEventCard();
+      drawTimeline();
+      drawOverlay();
+    } catch (_) {
+      // Keep UI usable even if events endpoint fails transiently.
+    }
+  }
+
   function updateClockDisplays() {
     if (!playheadMs || segments.length === 0) {
       hudTime.textContent = '--:--:--';
@@ -493,8 +782,10 @@
     playheadMs = resolved.ms;
     wantPlaying = autoPlay;
     updateClockDisplays();
+    syncActiveEventCard();
     ensurePlayheadVisible();
     drawTimeline();
+    drawOverlay();
 
     // Fast path: seeking inside already-buffered range of the currently loaded segment.
     if (resolved.idx === currentIdx && activeSlot.readyState >= 1 && isBufferedAt(activeSlot, offsetSec)) {
@@ -562,8 +853,10 @@
       if (Number.isFinite(t)) {
         playheadMs = seg.start_ms + Math.round(t * 1000);
         updateClockDisplays();
+        syncActiveEventCard();
         ensurePlayheadVisible();
         drawTimeline();
+        drawOverlay();
         if (Number.isFinite(slot.duration) && slot.duration - t <= PRELOAD_LEAD_SECS) {
           preloadNext(currentIdx);
         }
@@ -574,12 +867,20 @@
       if (slot === activeSlot) {
         wantPlaying = true;
         updatePlayButton();
+        startOverlayLoop();
       }
     });
 
     slot.addEventListener('pause', () => {
       if (slot === activeSlot) {
         updatePlayButton();
+        drawOverlay();
+      }
+    });
+
+    slot.addEventListener('loadeddata', () => {
+      if (slot === activeSlot) {
+        drawOverlay();
       }
     });
 
@@ -687,6 +988,21 @@
       ctx.fillRect(x1, trackTop, Math.max(1.5, x2 - x1), 2);
     }
 
+    // Cat presence event highlights on timeline
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      const evEnd = eventEndMs(ev);
+      if (evEnd < viewStartMs || ev.start_ms > viewEndMs) continue;
+      const x1 = Math.max(0, msToX(ev.start_ms));
+      const x2 = Math.min(w, msToX(evEnd));
+      const bw = Math.max(4, x2 - x1);
+      const isSelected = ev.id === activeEventId;
+      ctx.fillStyle = isSelected ? 'rgba(240, 173, 94, 0.85)' : 'rgba(240, 173, 94, 0.58)';
+      ctx.fillRect(x1, trackTop + 3, bw, trackHeight - 6);
+      ctx.fillStyle = '#f6c882';
+      ctx.fillRect(x1, trackTop, bw, 3);
+    }
+
     // Time ticks & labels
     const step = pickTickStep(viewSpanMs);
     const firstTick = Math.ceil(viewStartMs / step) * step;
@@ -745,8 +1061,14 @@
     hoverX = x;
     const ms = xToMs(x);
     const hasVideo = findSegmentAt(ms) >= 0;
-    hoverTip.textContent = hasVideo ? formatTime(ms) : `${formatTime(ms)} · 无录像`;
-    hoverTip.classList.toggle('empty', !hasVideo);
+    const hitEvent = findEventAt(ms, 1000);
+    if (hitEvent) {
+      const label = (hitEvent.meta_json && hitEvent.meta_json.summary) || '猫咪出没';
+      hoverTip.textContent = `${formatTime(ms)} · ${label}`;
+    } else {
+      hoverTip.textContent = hasVideo ? formatTime(ms) : `${formatTime(ms)} · 无录像`;
+    }
+    hoverTip.classList.toggle('empty', !hasVideo && !hitEvent);
     const clampedLeft = Math.max(44, Math.min(rect.width - 44, x));
     hoverTip.style.left = `${clampedLeft}px`;
     hoverTip.hidden = false;
@@ -903,6 +1225,8 @@
         currentIdx = segments.findIndex((s) => s.url === activeUrl);
         drawTimeline();
       }
+      annotationsCache.clear();
+      await loadEvents();
     } catch (err) {
       setOverlay(true, `无法获取录像（${err.message}）`, false);
     } finally {
@@ -1017,7 +1341,24 @@
     }
   });
 
-  window.addEventListener('resize', drawTimeline);
+  overlayToggleBtn.addEventListener('click', () => {
+    showOverlay = !showOverlay;
+    overlayToggleBtn.classList.toggle('active', showOverlay);
+    drawOverlay();
+  });
+
+  eventsToggleBtn.addEventListener('click', () => {
+    showEventsPanel = !showEventsPanel;
+    eventsPanel.hidden = !showEventsPanel;
+    eventsToggleBtn.classList.toggle('active', showEventsPanel);
+    drawTimeline();
+    drawOverlay();
+  });
+
+  window.addEventListener('resize', () => {
+    drawTimeline();
+    drawOverlay();
+  });
 
   loadRecordings(true);
 })();

@@ -1,0 +1,48 @@
+# catfriend-ai 配置文件示例
+# 上线树莓派默认使用 RTSP 实时流；离线调试可改为 type = "mp4" 或通过 --mp4 命令行覆盖。
+
+[source]
+# "rtsp" 或 "mp4"
+type = "rtsp"
+# 树莓派本机 MediaMTX RTSP 地址（与 catfriend-video 复用同一路采集）
+rtsp_url = "rtsp://127.0.0.1:8554/live"
+# 仅在 type = "mp4" 时使用（支持单个文件或目录）
+mp4_path = ""
+# 目标推理帧率（Hz），忙时自动丢弃旧帧
+target_fps = 2.0
+# RTSP 断线重连间隔（秒）
+reconnect_secs = 2.0
+
+[detector]
+# 模型路径或名称：支持 .pt、导出的 NCNN 目录（如 yolo11n_ncnn_model）或 .onnx
+model = "yolo11n.pt"
+# 上报到数据库的模型标识（留空则自动取 model 文件名）
+model_name = "yolo11n"
+# 推理输入尺寸：640 精度更高，树莓派若负载偏高可改为 480
+imgsz = 640
+# 置信度阈值
+conf = 0.35
+# COCO 类别 ID：15=cat, 16=dog（白色长毛猫易被误标为 dog，单猫家庭默认合并为 cat）
+target_classes = [15, 16]
+# 统一输出的标注标签
+output_label = "cat"
+
+[tracker]
+# 写入 events 表的事件类型
+event_type = "cat_presence"
+# 连续检出多少帧才正式创建事件（过滤单帧偶发误报）
+confirm_frames = 2
+# 连续多少秒未检出则结束当前事件
+lost_timeout_secs = 10.0
+# 追踪期间每隔多少秒批量上报一次标注并更新 end_ms
+flush_interval_secs = 3.0
+# 单次最多缓存多少条标注即触发刷出
+flush_batch_size = 20
+
+[sink]
+# "http"（上报 catfriend-video 8091）、"jsonl"（本地调试）或 "both"
+type = "http"
+api_base_url = "http://127.0.0.1:8091"
+timeout_secs = 5.0
+# 仅在 type 为 "jsonl" 或 "both" 时写入
+jsonl_path = "catfriend-ai-events.jsonl"

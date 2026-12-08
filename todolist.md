@@ -23,30 +23,27 @@
   - **起播与拖动优化已验收**：树莓派 Rust 端新增 `index_fmp4` 本地盒偏移扫描与 `/api/recordings/:name?start=<secs>` 寻址流（拼 `[ftyp][moov]` + 目标关键帧 `moof` 起流式下发，附带 `x-video-codec` / 时长响应头）；前端 `playback.js` 改用 MSE 边收边播并用 `AbortController` 取消旧流；已完成的历史分段放开 `Cache-Control: private, max-age=3600`（最新正在写入段保持 `no-store`），经云主机中转隧道起播与拖动由 20–35 秒降至约 0.5–1 秒。
 - **涉及模块**：`设备端服务/catfriend-video/`（`recording.rs`、`http.rs`、`static/playback.html`、`static/playback.js`）
 
----
+### 3. 通用 SQLite 存储与事件/轨迹 API（`store.rs`）
 
-## 接下来做什么
-
-### 3. 通用 SQLite 存储与事件/轨迹 API（`store.rs`）← 下一步
-
-- **目标**：在 `catfriend-video` 内提供 SQLite 唯一读写入口，存储 AI 检测结果与帧级轨迹，供 `catfriend-ai` 写入和回放页查询。
-- **数据模型（已收敛为两张表）**：
-  - 不建 `recordings` 表：录像列表继续直接扫目录（12 小时约 720 个文件，< 2 ms），旧事件随 12 小时循环清理按时间窗口同步删除。
-  - `events`（事件）：`id`、`event_type`（如 `cat_detected`）、`model`（如 `yolo11n`）、`start_ms`、`end_ms`、`confidence`、`meta_json`。
-  - `annotations`（帧级标注/轨迹，外键关联 `events.id` 并级联删除）：`id`、`event_id`、`ts_ms`、`label`、`x`、`y`、`w`、`h`（归一化坐标）、`confidence`、`extra_json`。
-- **接口范围（仅挂在 `127.0.0.1:8091`）**：
-  - 写入接口：`POST /api/events`（创建/更新事件）、`POST /api/events/:id/annotations`（批量写入帧级标注）。
-  - 查询接口：`GET /api/events?from=...&to=...&event_type=...`、`GET /api/events/:id/annotations`。
+- **已验证状态**：
+  - 树莓派已部署并在 `/home/cat/recordings/catfriend.db` 自动初始化 SQLite（WAL 模式 + `foreign_keys = ON`），包含 `events` 与 `annotations`（外键 `ON DELETE CASCADE`）两张表，周期清理任务随 `retention_hours` 同步按时间窗口清理过期事件及级联标注。
+  - `127.0.0.1:8091` 实机验收通过：`POST /api/events`（创建 `201` / 局部更新 `200`）、`POST /api/events/:id/annotations`（批量写入 `201`）、`GET /api/events?from=...&to=...&event_type=...`、`GET /api/events/:id/annotations` 均正常，`10.0.0.3:8090/api/events` 返回 `404` 保持隔离，直播 `/api/status` 保持 `healthy=true`。
 - **涉及模块**：`设备端服务/catfriend-video/`（新增 `store.rs`，接入 `http.rs`、`recording.rs` 清理联动、`config.rs`、`main.rs`）
 
 ### 4. 独立 AI 进程 `catfriend-ai`（YOLO 猫咪检测与简易轨迹）
 
-- **目标**：在树莓派上独立运行轻量 YOLO 检测并聚合简易移动轨迹，与视频服务进程隔离。
-- **模块分层**：`source`（支持本机 RTSP 实时流与本地 MP4 离线回放）→ `detector`（首版轻量 YOLO，2–3 fps 试跑，忙时丢旧帧）→ `tracker`（相邻框距离/重叠关联与出没生命周期）→ `sink`（HTTP POST 上报 `127.0.0.1:8091`，预留 ROS 2 输出口）。
-- **验证顺序**：先用已录下的真实画面（白天、夜间、超广角远距）离线评估模型效果，再在树莓派实测直播 + 录像 + YOLO 并发负载与温度。
+- **已验证状态**：
+  - 已实现 `source`（实时 RTSP 独立抓帧线程丢旧帧 + 本地 MP4 离线回放）→ `detector`（纯 `onnxruntime` 零 PyTorch 推理，兼容 Ultralytics `.pt` / NCNN，默认合并 COCO `cat(15)` + `dog(16)` 为 `cat`）→ `tracker`（2 帧确认触发、10 秒消失封口、周期批量刷出归一化框与中心点）→ `sink`（HTTP 上报 `127.0.0.1:8091` 与 JSONL 调试）。
+  - **树莓派 4B 实机并发验收**：部署在 `/home/cat/cat_friend/设备端服务/catfriend-ai/`（独立 venv `/home/cat/catfriend-ai-venv` 复用系统 `cv2` 仅装 `onnxruntime`）。实测 `yolo11n_640.onnx` 约 `661 ms/帧`、`yolo11n_480.onnx` 约 `377–392 ms/帧`（稳跑 `2.0 fps`）；直播 + 录像 + 实时 RTSP 并发下 SoC 温度约 `55–56.4°C`、`throttled=0x0`，直播 `/api/status` 保持 `healthy=true`。真实录像 `12-17-12` 实机入库 `catfriend.db` 并回读事件（`id=2`）与 20 条标注通过；后续调整摄像头机位后继续观察实景准确率。
+- **涉及模块**：`设备端服务/catfriend-ai/`（`config.py`、`models.py`、`source.py`、`detector.py`、`tracker.py`、`sink.py`、`main.py`、`tests/`）
+
+---
+
+## 接下来做什么
 
 ### 5. 桌面回放页叠加猫咪出没时间线与轨迹
 
-- **目标**：在桌面回放页展示“猫咪出没”事件列表与时间线高亮，点击事件直接跳转到对应录像，播放时按视频帧时间同步叠加检测框和移动轨迹。
+- **当前状态（已部署树莓派，待浏览器目视验收）**：
+  - `playback.html` / `playback.js` 已新增右侧可折叠“猫咪出没”事件列表（点击直接跳转到事件开始前 1 秒并起播，预留 `meta_json.summary` 行为描述展示）、底部时间轴暖色事件高亮与悬停提示，以及视频画面帧同步 `<canvas>` 叠加层（精准适配 `object-fit: contain` 尺寸，实时绘制检测框、置信度标签与移动轨迹；相邻间隔 > 4 秒或标注含 `camera_moving: true` 时自动断开连线）。
+  - 树莓派已重新编译部署 `catfriend-video` 并重启验收通过：`10.0.0.3:8090/api/status` 保持 `healthy=true`，`127.0.0.1:8091/` 与 `/playback.js` 已提供新界面，且 `catfriend-ai` 在服务重启后自动完成 RTSP 断线重连。待用户在浏览器刷新 `http://127.0.0.1:8091` 点击 `12:17` 事件目视验收叠加效果。
 - **涉及模块**：`设备端服务/catfriend-video/static/playback.html`、`playback.js`
-- **待考虑要点**：以视频帧时间轴对齐录像与轨迹，跨分段/重连可对齐；云台转动期间在展示层断开轨迹连线，避免将镜头位移画成猫的移动。

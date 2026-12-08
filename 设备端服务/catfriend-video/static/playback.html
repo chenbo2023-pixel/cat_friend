@@ -18,6 +18,8 @@
       --accent: #b7dfc8;
       --accent-dim: rgba(183, 223, 200, 0.22);
       --playhead: #e2b974;
+      --event: #f0ad5e;
+      --event-dim: rgba(240, 173, 94, 0.18);
       --danger: #e59b8c;
     }
     * { box-sizing: border-box; }
@@ -129,7 +131,7 @@
       flex: 1;
       min-height: 0;
       display: flex;
-      align-items: center;
+      align-items: stretch;
       justify-content: center;
       background: #0c0b0a;
       position: relative;
@@ -138,11 +140,117 @@
     }
     .video-stage {
       position: relative;
-      width: 100%;
+      flex: 1;
+      min-width: 0;
       height: 100%;
       display: flex;
       align-items: center;
       justify-content: center;
+    }
+    .overlay-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 3;
+      pointer-events: none;
+    }
+
+    /* Events sidebar */
+    .events-panel {
+      flex: 0 0 260px;
+      width: 260px;
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .events-header {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .events-count {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--event);
+      background: var(--event-dim);
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-variant-numeric: tabular-nums;
+    }
+    .events-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .events-empty {
+      padding: 24px 12px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+    .event-card {
+      width: 100%;
+      height: auto;
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 4px;
+      text-align: left;
+    }
+    .event-card:hover {
+      background: var(--surface-hover);
+      border-color: #544b3e;
+    }
+    .event-card.active {
+      background: var(--event-dim);
+      border-color: rgba(240, 173, 94, 0.7);
+      color: var(--text);
+    }
+    .event-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    .event-card-dur {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--event);
+    }
+    .event-card-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .event-card-summary {
+      font-size: 11px;
+      color: var(--text);
+      opacity: 0.9;
+      line-height: 1.4;
     }
     .video-slot {
       position: absolute;
@@ -311,6 +419,14 @@
 
     @media (max-width: 780px) {
       .storage-pill { display: none; }
+      .events-panel {
+        position: absolute;
+        right: 0;
+        top: 0;
+        bottom: 0;
+        z-index: 8;
+        box-shadow: -8px 0 24px rgba(0, 0, 0, 0.5);
+      }
       .transport {
         grid-template-columns: 1fr;
         gap: 8px;
@@ -329,7 +445,9 @@
     </div>
     <div class="top-actions">
       <span id="storagePill" class="storage-pill" title="录像存储状态"></span>
-      <button type="button" id="refreshBtn" title="刷新录像">刷新</button>
+      <button type="button" id="overlayToggleBtn" class="active" title="显示或隐藏检测框与轨迹">框与轨迹</button>
+      <button type="button" id="eventsToggleBtn" class="active" title="展开或收起猫咪出没列表">事件 (0)</button>
+      <button type="button" id="refreshBtn" title="刷新录像与事件">刷新</button>
       <button type="button" id="snapshotBtn" disabled title="截取当前画面">截图</button>
       <button type="button" id="downloadBtn" disabled title="下载当前所在分钟原片">下载片段</button>
     </div>
@@ -339,6 +457,7 @@
     <div class="video-stage" id="videoStage">
       <video id="playerA" class="video-slot active" playsinline muted preload="none"></video>
       <video id="playerB" class="video-slot standby" playsinline muted preload="none"></video>
+      <canvas id="overlayCanvas" class="overlay-canvas"></canvas>
       <div class="hud-time" id="hudTime">--:--:--</div>
       <div class="hud-toast" id="hudToast" hidden></div>
       <div class="stage-overlay" id="stageOverlay">
@@ -346,6 +465,15 @@
         <span id="stageMsg">加载中</span>
       </div>
     </div>
+    <aside class="events-panel" id="eventsPanel" aria-label="猫咪出没事件">
+      <div class="events-header">
+        <span>猫咪出没</span>
+        <span class="events-count" id="eventsCount">0</span>
+      </div>
+      <div class="events-list" id="eventsList">
+        <div class="events-empty">暂无检测事件</div>
+      </div>
+    </aside>
   </main>
 
   <section class="dock" aria-label="回放时间轴">

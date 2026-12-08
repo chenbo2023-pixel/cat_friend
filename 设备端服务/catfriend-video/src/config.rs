@@ -28,6 +28,7 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct Recording {
     pub dir: PathBuf,
+    pub db_path: Option<PathBuf>,
     pub playback_listen: SocketAddr,
     pub segment_secs: u64,
     pub part_secs: u64,
@@ -41,6 +42,7 @@ impl Default for Recording {
     fn default() -> Self {
         Self {
             dir: PathBuf::new(),
+            db_path: None,
             playback_listen: "127.0.0.1:8091".parse().unwrap(),
             segment_secs: 60,
             part_secs: 1,
@@ -53,6 +55,12 @@ impl Default for Recording {
 }
 
 impl Recording {
+    pub fn resolved_db_path(&self) -> PathBuf {
+        self.db_path
+            .clone()
+            .unwrap_or_else(|| self.dir.join("catfriend.db"))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let dir_str = self
             .dir
@@ -63,6 +71,17 @@ impl Recording {
         }
         if dir_str.contains('\n') || dir_str.contains('\r') || dir_str.contains('\0') {
             return Err("recording.dir 不能包含控制字符".into());
+        }
+        if let Some(db_path) = &self.db_path {
+            let db_str = db_path
+                .to_str()
+                .ok_or_else(|| "recording.db_path 必须是有效的 UTF-8 路径".to_owned())?;
+            if db_str.trim().is_empty() {
+                return Err("recording.db_path 不能为空".into());
+            }
+            if db_str.contains('\n') || db_str.contains('\r') || db_str.contains('\0') {
+                return Err("recording.db_path 不能包含控制字符".into());
+            }
         }
         if !self.playback_listen.ip().is_loopback() || self.playback_listen.port() == 0 {
             return Err("recording.playback_listen 必须是回环地址且端口非零（仅经 SSH 转发访问）".into());
@@ -357,6 +376,12 @@ mod tests {
         assert_eq!(rec.segment_secs, 60);
         assert_eq!(rec.part_secs, 1);
         assert_eq!(rec.retention_hours, 12);
+        assert_eq!(rec.resolved_db_path(), PathBuf::from("/tmp/catfriend-rec/catfriend.db"));
+
+        let with_db = "mode = 'webrtc'\n[recording]\ndir = '/tmp/rec'\ndb_path = '/tmp/custom.db'\n";
+        let cfg = toml::from_str::<Config>(with_db).unwrap();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.recording.unwrap().resolved_db_path(), PathBuf::from("/tmp/custom.db"));
 
         // Recording is rejected in MJPEG mode.
         let mjpeg = "mode = 'mjpeg'\n[recording]\ndir = '/tmp/catfriend-rec'\n";
@@ -365,6 +390,8 @@ mod tests {
         for bad in [
             "dir = ''",
             "dir = '   '",
+            "dir = '/tmp/rec'\ndb_path = ''",
+            "dir = '/tmp/rec'\ndb_path = '   '",
             "dir = '/tmp/rec'\nsegment_secs = 4",
             "dir = '/tmp/rec'\nsegment_secs = 601",
             "dir = '/tmp/rec'\npart_secs = 0",

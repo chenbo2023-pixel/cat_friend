@@ -1,0 +1,27 @@
+[project]
+name = "catfriend-ai"
+version = "0.1.0"
+description = "Independent AI detection and tracking worker for CatFriend"
+requires-python = ">=3.11"
+dependencies = [
+    "opencv-python-headless>=4.10.0",
+    "ultralytics>=8.3.0",
+]
+
+[project.optional-dependencies]
+ncnn = ["ncnn>=1.0.20240820"]
+onnx = ["onnxruntime>=1.18.0"]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+catfriend-ai = "catfriend_ai.main:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["catfriend_ai*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

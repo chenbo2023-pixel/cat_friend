@@ -5,6 +5,7 @@ mod gimbal;
 mod http;
 mod media;
 mod recording;
+mod store;
 mod stream;
 mod transport;
 mod whep;
@@ -28,9 +29,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("用法：catfriend-video --config <TOML文件>".into()),
     };
     let config = config::Config::load(&path)?;
-    if let Some(recording) = &config.recording {
-        recording::ensure_dir(recording)?;
-    }
+    let event_store = match &config.recording {
+        Some(recording) => {
+            recording::ensure_dir(recording)?;
+            Some(store::Store::open(&recording.resolved_db_path())?)
+        }
+        None => None,
+    };
     let write_timeout = Duration::from_millis(config.server.write_timeout_ms);
     let listener = tokio::net::TcpListener::bind(config.server.listen).await?;
     let playback_listener = match &config.recording {
@@ -56,10 +61,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut playback_task = tokio::spawn({
         let mut stop = stop_sender.subscribe();
         let rec = recording_config.clone();
+        let store = event_store.clone();
         async move {
-            match (playback_listener, rec) {
-                (Some(listener), Some(recording)) => {
-                    let playback_app = http::playback_router(std::sync::Arc::new(recording));
+            match (playback_listener, rec, store) {
+                (Some(listener), Some(recording), Some(store)) => {
+                    let playback_app = http::playback_router(std::sync::Arc::new(recording), store);
                     transport::serve(listener, playback_app, write_timeout, stop).await
                 }
                 _ => {
@@ -75,9 +81,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let mut cleanup_task = tokio::spawn({
         let mut stop = stop_sender.subscribe();
+        let store = event_store.clone();
         async move {
             match recording_config {
-                Some(recording) => recording::run(recording, stop).await,
+                Some(recording) => recording::run(recording, store, stop).await,
                 None => loop {
                     if *stop.borrow_and_update() || stop.changed().await.is_err() {
                         break;

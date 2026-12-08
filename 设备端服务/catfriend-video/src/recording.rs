@@ -675,10 +675,12 @@ pub fn cleanup_once(
     Ok(report)
 }
 
-async fn run_cleanup_pass(config: &Recording) {
+async fn run_cleanup_pass(config: &Recording, store: Option<&crate::store::Store>) {
     let dir = stream_dir(config);
     let cfg = config.clone();
+    let store = store.cloned();
     let result = tokio::task::spawn_blocking(move || {
+        let now_ms = now_unix_ms();
         let avail = match available_disk_bytes(&dir) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
@@ -686,24 +688,40 @@ async fn run_cleanup_pass(config: &Recording) {
                 None
             }
         };
-        cleanup_once(&dir, &cfg, now_unix_ms(), avail)
+        let report = cleanup_once(&dir, &cfg, now_ms, avail);
+        let pruned_events = store.as_ref().and_then(|s| {
+            let retention_ms = (cfg.retention_hours as i64).saturating_mul(3600 * 1000);
+            let cutoff_ms = now_ms.saturating_sub(retention_ms);
+            match s.prune_before(cutoff_ms) {
+                Ok(n) => Some(n),
+                Err(err) => {
+                    tracing::warn!(error = %err, "清理过期 AI 事件失败");
+                    None
+                }
+            }
+        });
+        (report, pruned_events)
     })
     .await;
 
     match result {
-        Ok(Ok(report)) => {
-            if report.deleted_files > 0 || report.failed_deletions > 0 {
+        Ok((Ok(report), pruned_events)) => {
+            if report.deleted_files > 0
+                || report.failed_deletions > 0
+                || pruned_events.unwrap_or(0) > 0
+            {
                 tracing::info!(
                     deleted_files = report.deleted_files,
                     deleted_bytes = report.deleted_bytes,
                     remaining_files = report.remaining_files,
                     remaining_bytes = report.remaining_bytes,
                     failed_deletions = report.failed_deletions,
-                    "录像清理完成"
+                    pruned_events = pruned_events.unwrap_or(0),
+                    "录像与事件清理完成"
                 );
             }
         }
-        Ok(Err(err)) => {
+        Ok((Err(err), _)) => {
             tracing::warn!(error = %err, "录像目录扫描失败");
         }
         Err(err) => {
@@ -725,7 +743,11 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 }
 
 /// Periodic retention and disk-space cleanup task. Stops cleanly when `stop` signals true.
-pub async fn run(config: Recording, mut stop: watch::Receiver<bool>) {
+pub async fn run(
+    config: Recording,
+    store: Option<crate::store::Store>,
+    mut stop: watch::Receiver<bool>,
+) {
     let mut ticker = tokio::time::interval(Duration::from_secs(config.cleanup_interval_secs));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -737,7 +759,7 @@ pub async fn run(config: Recording, mut stop: watch::Receiver<bool>) {
         if *stop.borrow() {
             break;
         }
-        run_cleanup_pass(&config).await;
+        run_cleanup_pass(&config, store.as_ref()).await;
     }
 }
 
@@ -875,7 +897,7 @@ mod tests {
         let cfg = base_config(tmp.path());
         ensure_dir(&cfg).unwrap();
         let (tx, rx) = watch::channel(false);
-        let handle = tokio::spawn(run(cfg, rx));
+        let handle = tokio::spawn(run(cfg, None, rx));
         tx.send_replace(true);
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
@@ -1009,5 +1031,43 @@ mod tests {
         let t2 = parse_segment_start_ms("2026-12-03_10-01-00-000000.mp4").unwrap();
         assert!(is_segment_finalized(dir, t1));
         assert!(!is_segment_finalized(dir, t2));
+    }
+
+    #[tokio::test]
+    async fn cleanup_pass_prunes_expired_store_events() {
+        use crate::store::{EventFilter, Store, UpsertEvent};
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = base_config(tmp.path());
+        ensure_dir(&cfg).unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let now = now_unix_ms();
+        let old_ms = now - (cfg.retention_hours as i64 + 1) * 3600 * 1000;
+        let fresh_ms = now - 60 * 1000;
+
+        store
+            .upsert_event(UpsertEvent {
+                event_type: Some("cat_detected".into()),
+                model: Some("yolo11n".into()),
+                start_ms: Some(old_ms),
+                end_ms: Some(old_ms + 5000),
+                ..UpsertEvent::default()
+            })
+            .unwrap();
+        let (fresh, _) = store
+            .upsert_event(UpsertEvent {
+                event_type: Some("cat_detected".into()),
+                model: Some("yolo11n".into()),
+                start_ms: Some(fresh_ms),
+                ..UpsertEvent::default()
+            })
+            .unwrap();
+
+        run_cleanup_pass(&cfg, Some(&store)).await;
+
+        let remaining = store.list_events(EventFilter::default()).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, fresh.id);
     }
 }

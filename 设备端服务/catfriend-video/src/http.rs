@@ -1,6 +1,7 @@
 use crate::{
     config::{Mode, Recording},
     recording,
+    store::{Annotation, Event, EventFilter, NewAnnotation, Store, StoreError, UpsertEvent},
     stream::Video,
     whep::Sessions,
 };
@@ -176,15 +177,26 @@ async fn mjpeg(State(video): State<Arc<Video>>) -> Response {
     )
 }
 
-/// Independent desktop playback router, bound only to loopback (e.g. 127.0.0.1:8091).
+#[derive(Clone)]
+struct PlaybackState {
+    recording: Arc<Recording>,
+    store: Store,
+}
+
+/// Independent desktop playback and event-storage router, bound only to loopback (e.g. 127.0.0.1:8091).
 /// Never merged into the 8090 live-view router.
-pub fn playback_router(recording: Arc<Recording>) -> Router {
+pub fn playback_router(recording: Arc<Recording>, store: Store) -> Router {
     Router::new()
         .route("/", get(playback_index))
         .route("/playback.js", get(playback_script))
         .route("/api/recordings", get(list_recordings))
         .route("/api/recordings/:name", get(serve_recording).head(serve_recording))
-        .with_state(recording)
+        .route("/api/events", get(list_events).post(upsert_event))
+        .route(
+            "/api/events/:id/annotations",
+            get(list_annotations).post(insert_annotations),
+        )
+        .with_state(PlaybackState { recording, store })
 }
 
 async fn playback_index() -> Response {
@@ -226,10 +238,11 @@ struct RecordingsResponse {
 }
 
 async fn list_recordings(
-    State(rec): State<Arc<Recording>>,
+    State(state): State<PlaybackState>,
     Query(query): Query<RecordingsQuery>,
 ) -> Response {
-    let dir = recording::stream_dir(&rec);
+    let rec = &state.recording;
+    let dir = recording::stream_dir(rec);
     let scan = tokio::task::spawn_blocking(move || {
         let segments = recording::list_segments(&dir)?;
         let avail = recording::available_disk_bytes(&dir).ok();
@@ -368,12 +381,13 @@ fn recording_cache(mut response: Response, finalized: bool) -> Response {
 }
 
 async fn serve_recording(
-    State(rec): State<Arc<Recording>>,
+    State(state): State<PlaybackState>,
     AxumPath(name): AxumPath<String>,
     Query(query): Query<ServeRecordingQuery>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    let rec = &state.recording;
     // Strict whitelist: only valid MediaMTX timestamp filenames, no path traversal.
     let Some(start_unix_ms) = (!name.contains('/')
         && !name.contains('\\')
@@ -384,7 +398,7 @@ async fn serve_recording(
         return no_cache((StatusCode::BAD_REQUEST, "非法的录像文件名").into_response());
     };
 
-    let dir = recording::stream_dir(&rec);
+    let dir = recording::stream_dir(rec);
     let path = dir.join(&name);
 
     if let Some(start_secs) = query.start {
@@ -595,6 +609,158 @@ async fn serve_recording(
     recording_cache(response, finalized)
 }
 
+#[derive(Deserialize)]
+struct EventsQuery {
+    from: Option<i64>,
+    to: Option<i64>,
+    event_type: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct EventsResponse {
+    events: Vec<Event>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AnnotationsPayload {
+    List(Vec<NewAnnotation>),
+    Wrapped { annotations: Vec<NewAnnotation> },
+}
+
+impl AnnotationsPayload {
+    fn into_vec(self) -> Vec<NewAnnotation> {
+        match self {
+            Self::List(items) | Self::Wrapped { annotations: items } => items,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct InsertAnnotationsResponse {
+    event_id: i64,
+    inserted: usize,
+}
+
+#[derive(Deserialize)]
+struct AnnotationsQuery {
+    from: Option<i64>,
+    to: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct AnnotationsResponse {
+    event_id: i64,
+    annotations: Vec<Annotation>,
+}
+
+fn store_error_response(err: StoreError) -> Response {
+    match err {
+        StoreError::InvalidInput(msg) => no_cache((StatusCode::BAD_REQUEST, msg).into_response()),
+        StoreError::NotFound(msg) => no_cache((StatusCode::NOT_FOUND, msg).into_response()),
+        StoreError::Io(err) => {
+            tracing::warn!(error = %err, "事件存储 IO 失败");
+            no_cache((StatusCode::INTERNAL_SERVER_ERROR, "存储读写失败").into_response())
+        }
+        StoreError::Db(err) => {
+            tracing::warn!(error = %err, "事件存储数据库失败");
+            no_cache((StatusCode::INTERNAL_SERVER_ERROR, "数据库操作失败").into_response())
+        }
+    }
+}
+
+async fn upsert_event(
+    State(state): State<PlaybackState>,
+    Json(payload): Json<UpsertEvent>,
+) -> Response {
+    let store = state.store;
+    let result = tokio::task::spawn_blocking(move || store.upsert_event(payload)).await;
+    match result {
+        Ok(Ok((event, created))) => {
+            let status = if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            no_cache((status, Json(event)).into_response())
+        }
+        Ok(Err(err)) => store_error_response(err),
+        Err(err) => {
+            tracing::error!(error = %err, "事件写入任务失败");
+            no_cache((StatusCode::INTERNAL_SERVER_ERROR, "内部错误").into_response())
+        }
+    }
+}
+
+async fn list_events(
+    State(state): State<PlaybackState>,
+    Query(query): Query<EventsQuery>,
+) -> Response {
+    let store = state.store;
+    let filter = EventFilter {
+        from: query.from,
+        to: query.to,
+        event_type: query.event_type,
+        limit: query.limit,
+    };
+    let result = tokio::task::spawn_blocking(move || store.list_events(filter)).await;
+    match result {
+        Ok(Ok(events)) => no_cache(Json(EventsResponse { events }).into_response()),
+        Ok(Err(err)) => store_error_response(err),
+        Err(err) => {
+            tracing::error!(error = %err, "事件查询任务失败");
+            no_cache((StatusCode::INTERNAL_SERVER_ERROR, "内部错误").into_response())
+        }
+    }
+}
+
+async fn insert_annotations(
+    State(state): State<PlaybackState>,
+    AxumPath(event_id): AxumPath<i64>,
+    Json(payload): Json<AnnotationsPayload>,
+) -> Response {
+    let store = state.store;
+    let items = payload.into_vec();
+    let result =
+        tokio::task::spawn_blocking(move || store.insert_annotations(event_id, &items)).await;
+    match result {
+        Ok(Ok(inserted)) => no_cache(
+            (
+                StatusCode::CREATED,
+                Json(InsertAnnotationsResponse { event_id, inserted }),
+            )
+                .into_response(),
+        ),
+        Ok(Err(err)) => store_error_response(err),
+        Err(err) => {
+            tracing::error!(error = %err, "标注写入任务失败");
+            no_cache((StatusCode::INTERNAL_SERVER_ERROR, "内部错误").into_response())
+        }
+    }
+}
+
+async fn list_annotations(
+    State(state): State<PlaybackState>,
+    AxumPath(event_id): AxumPath<i64>,
+    Query(query): Query<AnnotationsQuery>,
+) -> Response {
+    let store = state.store;
+    let result =
+        tokio::task::spawn_blocking(move || store.list_annotations(event_id, query.from, query.to))
+            .await;
+    match result {
+        Ok(Ok(annotations)) => {
+            no_cache(Json(AnnotationsResponse { event_id, annotations }).into_response())
+        }
+        Ok(Err(err)) => store_error_response(err),
+        Err(err) => {
+            tracing::error!(error = %err, "标注查询任务失败");
+            no_cache((StatusCode::INTERNAL_SERVER_ERROR, "内部错误").into_response())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,7 +835,7 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let pb_task = tokio::spawn(transport::serve(
             pb_listener,
-            playback_router(rec),
+            playback_router(rec, Store::open_in_memory().unwrap()),
             Duration::from_secs(5),
             stop_rx.clone(),
         ));
@@ -841,7 +1007,7 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let pb_task = tokio::spawn(transport::serve(
             pb_listener,
-            playback_router(rec),
+            playback_router(rec, Store::open_in_memory().unwrap()),
             Duration::from_secs(5),
             stop_rx,
         ));
@@ -863,5 +1029,162 @@ mod tests {
 
         stop_tx.send_replace(true);
         pb_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn playback_router_serves_events_and_annotations_isolated_from_live() {
+        let tmp = TempDir::new().unwrap();
+        let rec = Arc::new(Recording {
+            dir: tmp.path().to_path_buf(),
+            ..Recording::default()
+        });
+        let store = Store::open_in_memory().unwrap();
+
+        let pb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pb_addr = pb_listener.local_addr().unwrap();
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let pb_task = tokio::spawn(transport::serve(
+            pb_listener,
+            playback_router(rec, store),
+            Duration::from_secs(5),
+            stop_rx.clone(),
+        ));
+        let video = Video::new(Config::default());
+        let live_task = tokio::spawn(transport::serve(
+            live_listener,
+            router(video),
+            Duration::from_secs(5),
+            stop_rx,
+        ));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Live router (8090) must NOT expose /api/events.
+        let live_events = client
+            .get(format!("http://{live_addr}/api/events"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(live_events.status(), StatusCode::NOT_FOUND);
+
+        // 2. Create event (201 Created).
+        let create_resp = client
+            .post(format!("http://{pb_addr}/api/events"))
+            .json(&serde_json::json!({
+                "event_type": "cat_detected",
+                "model": "yolo11n",
+                "start_ms": 1_700_000_000_000i64,
+                "confidence": 0.84,
+                "meta_json": {"track_id": 7}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: Event = create_resp.json().await.unwrap();
+        assert_eq!(created.event_type, "cat_detected");
+        assert_eq!(created.end_ms, None);
+
+        // 3. Update event (200 OK).
+        let update_resp = client
+            .post(format!("http://{pb_addr}/api/events"))
+            .json(&serde_json::json!({
+                "id": created.id,
+                "end_ms": 1_700_000_008_000i64,
+                "confidence": 0.93
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(update_resp.status(), StatusCode::OK);
+        let updated: Event = update_resp.json().await.unwrap();
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.end_ms, Some(1_700_000_008_000));
+        assert_eq!(updated.confidence, Some(0.93));
+
+        // 4. Batch insert annotations (wrapped form & array form).
+        let ann_resp1 = client
+            .post(format!("http://{pb_addr}/api/events/{}/annotations", created.id))
+            .json(&serde_json::json!({
+                "annotations": [
+                    {
+                        "ts_ms": 1_700_000_001_000i64,
+                        "label": "cat",
+                        "x": 0.2, "y": 0.3, "w": 0.25, "h": 0.35,
+                        "confidence": 0.86
+                    }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ann_resp1.status(), StatusCode::CREATED);
+        let ann_body1: serde_json::Value = ann_resp1.json().await.unwrap();
+        assert_eq!(ann_body1["inserted"], 1);
+
+        let ann_resp2 = client
+            .post(format!("http://{pb_addr}/api/events/{}/annotations", created.id))
+            .json(&serde_json::json!([
+                {
+                    "ts_ms": 1_700_000_002_000i64,
+                    "label": "cat",
+                    "x": 0.25, "y": 0.31, "w": 0.25, "h": 0.35,
+                    "confidence": 0.92,
+                    "extra_json": {"gimbal_moving": false}
+                }
+            ]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ann_resp2.status(), StatusCode::CREATED);
+
+        // 5. Query events by window & type.
+        let list: serde_json::Value = client
+            .get(format!(
+                "http://{pb_addr}/api/events?from=1700000005000&to=1700000010000&event_type=cat_detected"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list["events"].as_array().unwrap().len(), 1);
+        assert_eq!(list["events"][0]["id"], created.id);
+
+        // 6. Query annotations.
+        let anns: serde_json::Value = client
+            .get(format!("http://{pb_addr}/api/events/{}/annotations", created.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(anns["annotations"].as_array().unwrap().len(), 2);
+        assert_eq!(anns["annotations"][1]["extra_json"]["gimbal_moving"], false);
+
+        // 7. Validation & 404 checks.
+        let missing = client
+            .get(format!("http://{pb_addr}/api/events/99999/annotations"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let bad_req = client
+            .post(format!("http://{pb_addr}/api/events"))
+            .json(&serde_json::json!({ "event_type": "", "model": "yolo11n", "start_ms": 100 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_req.status(), StatusCode::BAD_REQUEST);
+
+        stop_tx.send_replace(true);
+        pb_task.await.unwrap().unwrap();
+        live_task.await.unwrap().unwrap();
     }
 }
